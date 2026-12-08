@@ -892,6 +892,21 @@ def _framing_phase(exe, cwd, check):
             p.terminate()
 
 
+def _cancel_scope_phase(check):
+    """The cancel-scope probe (mcp_cancel_scope.py, same directory): the
+    in-flight registry is keyed by the client and the request id together, so
+    a cancel from one client cannot reach another client's call that happens
+    to be using the same request id."""
+    try:
+        import mcp_cancel_scope
+    except ImportError:
+        print("SKIP cancel scope probes (mcp_cancel_scope.py not present)")
+        return
+    try:
+        mcp_cancel_scope.run(check)
+    except Exception as e:  # noqa: BLE001
+        check("robustness: cancel-scope phase raised %r" % (e,), False)
+
 def run(check):
     """Entry point used by mcp_smoke_client.py. `check(label, cond)` prints
     PASS/FAIL and counts failures."""
@@ -904,6 +919,7 @@ def run(check):
                      ("http", lambda: _http_phase(exe, cwd, check)),
                      ("framing", lambda: _framing_phase(exe, cwd, check)),
                      ("conn-cap", lambda: _connection_cap_phase(exe, cwd, check)),
+                     ("cancel-scope", lambda: _cancel_scope_phase(check)),
                      ("sanitize", lambda: _sanitize_probe(here, check) if here else None)):
         try:
             fn()

@@ -127,6 +127,38 @@ The Sniper convergence itself (`fractal_sfs_converge`) runs inside the core, whi
 its own double-precision accumulation over the unit box [-1, 1]^d; the distances it reports
 are the core's.
 
+## What a call may cost
+
+Every call into the core is bounded, so a request cannot turn into an unbounded amount of work.
+A call that would exceed a bound is refused with an error *before* any of the work is done.
+Each bound has a ceiling above the default it starts at, and the host can raise a limit towards
+it: `FRACTALSQL_SEARCH_WORK_LIMIT`, `FRACTALSQL_SUBSET_WORK_LIMIT`,
+`FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT`, `FRACTALSQL_FINGERPRINT_WORK_LIMIT` and
+`FRACTALSQL_GEOMETRY_WORK_LIMIT` each name the limit they raise. 0 restores the default, and a
+value the engine refuses leaves the default in place. They are read once, when the engine's
+process starts, and they are process-wide, so every client of that process shares them. The
+extension runs inside the PostgreSQL server, so the SQL surface and the MCP alike are bounded by
+the server's environment. Set them there; every backend inherits them.
+
+| What is bounded | How it is counted | Bound | Ceiling |
+| --- | --- | --- | --- |
+| search work | `iterations` x `population_size` x `diffusion_factor` x `dim`, per search (about 30 ns a unit) | 2^31 units | 2^36 units |
+| subset work | `n_items` x `k`, per `fractal_optimize_subset` | 2^24 units | 2^28 units |
+| periodogram samples | series length, per `fractal_periodogram` | 2^20 samples | 2^22 samples |
+| fingerprint work | `n_bits` x `dim`, per `fractal_state_fingerprint` | 2^28 units | 2^32 units |
+| geometry work | `n_points` x `dim`, per `fractal_dimension_boxcount` and `fractal_morphological_complexity` (under a microsecond a unit) | 2^22 units | 2^28 units |
+
+The search work limit counts the search's own tuning: that is the part of a
+search whose cost the size of the request does not bound. The corpus a search
+scans costs in proportion to the corpus, which the row and size limits bound.
+
+Some bounds are fixed outright. The point-cloud estimators reject any non-finite
+coordinate. The series functions -- `fractal_dimension_dfa`, `fractal_dimension_drift`,
+`fractal_change_point_detect` -- take at most 2^27 samples. `fractal_cortical_folding`
+takes at most 2^22 vertices and is refused when near-coplanar input makes the hull build
+run away. The portfolio optimizers bound `n_restarts` x `n_assets` x `n_assets` at 2^27.
+`fractal_cycle_detect` allocates at most 64 MiB.
+
 ## `fractal_sfs_converge`
 **Sniper Mode Convergence**
 

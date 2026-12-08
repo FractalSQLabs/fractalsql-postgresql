@@ -244,10 +244,10 @@ jobs:
     # build_test.sh's own pg_bindir() already tries `brew --prefix
     # postgresql@$MAJOR` first on Darwin (see build_test.sh's pg_bindir
     # comment) -- same Homebrew-install pattern install-test.yml's
-    # macos-install job and release.yml's build-darwin job already use,
-    # so no explicit PG_BINDIR/path plumbing is needed here, unlike the
-    # Windows job above (build_test.ps1's -PgDir is mandatory, no
-    # auto-detection). Debugged end-to-end against real Darwin/x86_64
+    # macos-install job and release.yml's build-darwin job already use.
+    # The install step below sets PG_BINDIR as well, so the gate builds
+    # against the major it just installed rather than whatever Homebrew
+    # has. Debugged end-to-end against real Darwin/x86_64
     # hardware during development -- see build_test.sh's TMPROOT
     # (symlink-canonical /tmp, since macOS's own /tmp -> /private/tmp
     # trips fractalsql-core's reasoning-plugin path-canonicalization
@@ -264,26 +264,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - name: Install PostgreSQL ${{ matrix.pg }} (Homebrew)
+      - name: Install PostgreSQL ${{ matrix.pg }}
         run: |
           set -euo pipefail
-          # openssl@3 + pkg-config: gate 33 (mcp_smoke) and the other MCP
-          # gates build the server via mcp/Makefile, which resolves libpq
-          # and openssl through pkg-config. Without them those gates
-          # self-skip, so a green CI would say nothing about the MCP
-          # surface.
-          brew install postgresql@${{ matrix.pg }} openssl@3 pkg-config
-          # Homebrew's postgresql@<major> and openssl@3 are keg-only, so
-          # their .pc files sit outside pkg-config's default search path.
-          # Point PKG_CONFIG_PATH at them, the same pair
-          # scripts/package-darwin.sh exports for the release build.
-          pg_prefix="$(brew --prefix postgresql@${{ matrix.pg }})"
-          pg_pc="$(find "$pg_prefix/lib" -name libpq.pc -print -quit 2>/dev/null || true)"
-          pc_path="$(brew --prefix openssl@3)/lib/pkgconfig"
-          if [ -n "$pg_pc" ]; then
-            pc_path="$(dirname "$pg_pc"):$pc_path"
-          fi
-          echo "PKG_CONFIG_PATH=$pc_path" >> "$GITHUB_ENV"
+          # Homebrew disables a formula once the major reaches its upstream
+          # end of life (postgresql@14 on 2026-11-30), so the script falls
+          # back to EDB's per-major archive. It exports PG_BINDIR +
+          # PKG_CONFIG_PATH through $GITHUB_ENV, which reaches the later
+          # steps of the job, not this one.
+          chmod +x scripts/ci/install_pg_macos.sh
+          PG_MAJOR=${{ matrix.pg }} ./scripts/ci/install_pg_macos.sh ${{ matrix.pg }}
 
       - name: Install psycopg (the libpq-driven gates)
         run: |
@@ -846,7 +836,7 @@ jobs:
           set -euo pipefail
           V="$(./mcp/fractalsql-postgresql-mcp --version)"
           echo "version: ${V}"
-          test "${V}" = "2.0.23"
+          test "${V}" = "2.0.24"
           LINES="$(./mcp/fractalsql-postgresql-mcp --list-tools | wc -l)"
           # The expected count is READ from the manifest and the safety lock
           # rather than written down here: a hardcoded number goes stale the

@@ -117,6 +117,16 @@ endif
 # multiply-add (aarch64, ppc64le) or a vectorised reduction would change the last bits (precision plan R3).
 PG_CFLAGS = -ffp-contract=off -fno-tree-vectorize
 PG_CPPFLAGS = -Iinclude $(FSQL_COV_FLAGS) $(FSQL_SAN_FLAGS) $(FSQL_FI_FLAGS) $(FSQL_OPENSSL_CPPFLAGS)
+# The macOS deployment target. PG_CFLAGS is appended to the vendored PGXS's
+# own CFLAGS, so this one wins over anything baked into the PostgreSQL the
+# extension is built against -- and some of them bake an older floor in
+# (the EDB per-major archives carry -mmacosx-version-min=10.14, which the
+# compiler takes as the deployment target: 10.15 for timespec_get, which this
+# extension uses). The workflow's MACOSX_DEPLOYMENT_TARGET does the same job
+# where the vendored CFLAGS leave it open.
+ifeq ($(shell uname -s),Darwin)
+  PG_CFLAGS += -mmacosx-version-min=11.0
+endif
 # Static-link the core archive into the extension .so.
 # -lm: math symbols (sqrt, etc.) the core depends on.
 # -ldl: dlopen/dlsym used by fsql_load_reasoning inside the sovereign archive.
@@ -184,6 +194,32 @@ verify-vendor:
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# --- Architecture -----------------------------------------------------------
+#
+# The vendored core archive is single-architecture, so the extension has
+# to be too. A PostgreSQL built for several architectures at once -- EDB's
+# per-major macOS archives are, and their PGXS names "-arch x86_64 -arch
+# arm64" -- makes clang do a universal link, and the slice for the other
+# architecture has nothing to link against: ld64 reports "found
+# architecture 'arm64', required architecture 'x86_64'" and the link
+# fails. Naming one more architecture does not help (it only appends,
+# and clang still builds both slices), so the vendored pairs are dropped
+# and this build's own architecture is named instead.
+#
+# That architecture is the one the vendored archive was built for: the
+# platform subdirectory's name carries it (darwin-arm64), and a cross
+# build (package-darwin.sh building x86_64 on an arm64 runner) overrides
+# the platform with the one it is building for.
+ifeq ($(shell uname -s),Darwin)
+  FSQL_TARGET_ARCH := $(lastword $(subst -, ,$(FSQL_PLATFORM)))
+  # `override` because PGXS sets CFLAGS with one too, and an override
+  # assignment is not displaced by a plain one.
+  override CFLAGS  := $(filter-out -arch-%,$(subst -arch ,-arch-,$(CFLAGS)))
+  override LDFLAGS := $(filter-out -arch-%,$(subst -arch ,-arch-,$(LDFLAGS)))
+  override CFLAGS  += -arch $(FSQL_TARGET_ARCH)
+  override LDFLAGS += -arch $(FSQL_TARGET_ARCH)
+endif
 
 # Append verify-vendor as a prerequisite on PGXS's `all` target.
 # `all: verify-vendor` adds verify-vendor to the dependency list of

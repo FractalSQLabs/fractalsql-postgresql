@@ -7,6 +7,8 @@
 // from the placeholder list entirely — passing NULL would NOT hit the SQL
 // function's own DEFAULT (postgres only applies a default when the argument
 // is omitted), and several defaults are NULL-vs-value sensitive (seed, context).
+// Postgres matches unnamed arguments by position, so every argument that follows
+// an omitted one is passed by name (name => $n).
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,6 +23,14 @@ namespace fsqlmcp
         Kind        kind = Simple;
         std::string cast;       // explicit cast, e.g. "float8[]" / "int4" / "text" / "int8" / "jsonb"
         std::string value;      // already-normalized text (from the vectors:: helpers)
+        std::string name;       // the SQL parameter's name; needed when an earlier argument is omitted
+
+        PgBind as( const std::string& param ) const
+        {
+            PgBind b = *this;
+            b.name = param;
+            return b;
+        }
 
         static PgBind s( const std::string& cast, const std::string& v )
         {
@@ -28,25 +38,26 @@ namespace fsqlmcp
             // in text parameter mode the bound string is parsed as-is, so the CSV
             // form must be braced ({0.1,0.2}).
             if( cast.size() >= 2 && cast.compare( cast.size() - 2, 2, "[]" ) == 0 )
-                return PgBind{ Simple, cast, "{" + v + "}" };
-            return PgBind{ Simple, cast, v };
+                return PgBind{ Simple, cast, "{" + v + "}", {} };
+            return PgBind{ Simple, cast, v, {} };
         }
-        static PgBind textArr( const std::string& v ) { return PgBind{ TextArray, "jsonb", v }; }
+        static PgBind textArr( const std::string& v ) { return PgBind{ TextArray, "jsonb", v, {} }; }
     };
 
     // Builds "SELECT [*] fn($1::t1, [snippet($2)], ...)" plus the matching bind
-    // vector. Absent (nullopt) binds are omitted, preserving positional order
-    // of the REMAINING arguments.
+    // vector. Absent (nullopt) binds are omitted; the arguments before the first
+    // gap are positional and every one after it is named.
     inline std::pair<std::string, std::vector<std::string>>
     pgSelectCall( const std::string& fn, const std::vector<std::optional<PgBind>>& args, bool tableForm )
     {
         std::string sql = tableForm ? "SELECT * FROM " + fn + "(" : "SELECT " + fn + "(";
         std::vector<std::string> binds;
         bool first = true;
+        bool gap = false;
         int n = 0;
         for( const auto& opt : args )
         {
-            if( !opt ) continue;
+            if( !opt ) { gap = true; continue; }
             const PgBind& b = *opt;
             ++n;
             std::string ph;
@@ -55,6 +66,13 @@ namespace fsqlmcp
                 case PgBind::Simple:    ph = "$" + std::to_string( n ) + "::" + b.cast; break;
                 case PgBind::TextArray: ph = "(SELECT array_agg(x) FROM jsonb_array_elements_text($" +
                                            std::to_string( n ) + "::jsonb) AS x)"; break;
+            }
+            if( gap )
+            {
+                if( b.name.empty() )
+                    throw ToolError( ErrorClass::ServerInternal,
+                                     fn + ": an argument that follows an omitted one has no parameter name" );
+                ph = b.name + " => " + ph;
             }
             if( !first ) sql += ", ";
             first = false;
@@ -70,9 +88,9 @@ namespace fsqlmcp
     {
         if( !args.contains( key ) || args.at( key ).is_null() ) return std::nullopt;
         const Json& v = args.at( key );
-        if( v.is_boolean() ) return PgBind::s( cast, v.get<bool>() ? "true" : "false" );
-        if( v.is_number() )  return PgBind::s( cast, v.dump() );
-        return PgBind::s( cast, v.get<std::string>() );
+        if( v.is_boolean() ) return PgBind::s( cast, v.get<bool>() ? "true" : "false" ).as( key );
+        if( v.is_number() )  return PgBind::s( cast, v.dump() ).as( key );
+        return PgBind::s( cast, v.get<std::string>() ).as( key );
     }
 
     // An optional argument that the tool advertises a DEFAULT for, where the
@@ -85,7 +103,7 @@ namespace fsqlmcp
     inline std::optional<PgBind> bindOrDefault( const Json& args, const char* key,
                                                  const std::string& cast, const std::string& def )
     {
-        if( !args.contains( key ) || args.at( key ).is_null() ) return PgBind::s( cast, def );
+        if( !args.contains( key ) || args.at( key ).is_null() ) return PgBind::s( cast, def ).as( key );
         return bindIf( args, key, cast );
     }
 }

@@ -18,11 +18,11 @@ namespace fsqlmcp
     // and any token/key-shaped GUC are never listed here.
     // agent_partial_reasoning_fail is per-session (see db.h applyAgentPartial)
     // and listed so a client can see this session's failure behaviour.
-    static const std::array<const char*, 12> kConfigKeys{
+    static const std::array<const char*, 13> kConfigKeys{
         "fractalsql.reasoning_plugin", "fractalsql.http_url", "fractalsql.http_model",
         "fractalsql.http_allow_plaintext", "fractalsql.http_embed_url", "fractalsql.http_embed_model",
         "fractalsql.http_think", "fractalsql.text_to_sql_max_attempts",
-        "fractalsql.text_to_sql_allowed_statements", "fractalsql.text_to_sql_use_review",
+        "fractalsql.text_to_sql_allowed_statements", "fractalsql.text_to_sql_use_review", "fractalsql.auto_execute",
         "fractalsql.enterprise_lib", "fractalsql.agent_partial_reasoning_fail"
     };
 

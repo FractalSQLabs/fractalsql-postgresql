@@ -274,7 +274,7 @@ namespace fsqlmcp
                 PgBind::s( "float8[]", vectors::vectorParamToText( a.at( "baseline_vec" ), "baseline_vec" ) ),
                 PgBind::s( "float8[]", vectors::vectorParamToText( a.at( "current_vec" ), "current_vec" ) ),
                 a.contains( "cohort_doc_ids" ) && !a.at( "cohort_doc_ids" ).is_null()
-                    ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "cohort_doc_ids" ), "cohort_doc_ids" ) ) )
+                    ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "cohort_doc_ids" ), "cohort_doc_ids" ) ).as( "cohort_doc_ids" ) )
                     : std::nullopt,
                 bindIf( a, "k", "int4" ), bindIf( a, "id_col", "text" ) } ); } } );
         t.back().description = std::string("Cohort-restricted patient triage with baseline->current drift: "
@@ -288,7 +288,7 @@ namespace fsqlmcp
         t.push_back( ToolSpec{ "fractal_agent_data_analyst", "agency", ToolClass::Expensive,
             { Str("question",true,"Natural-language question."), StrArray("table_names",false,"Tables to scope to (null = auto-discover)."),
               Int("max_retries",false,"Self-correction retries.",2), Str("context",false,"Optional JSON context.","{}"),
-              Bool_("auto_execute",false,"Default false: only generate and validate the SQL (no execution, no analysis). true is an explicit opt-in to run the generated SQL under this connection's role and analyse the real result.",false) },
+              Bool_("auto_execute",false,"Default false: only generate and validate the SQL (no execution, no analysis). true is an explicit opt-in to run the generated SQL under this connection's role and analyse the real result. The operator setting fractalsql.auto_execute can refuse execution ('off') or stop the generated statement from calling the model ('strict').",false) },
             std::nullopt, true, false,
             [&db]( const Json& a, CallCtx& ) {
                 // Execution is an explicit per-call opt-in. Without it the
@@ -296,7 +296,7 @@ namespace fsqlmcp
                 const bool exec = a.value( "auto_execute", false );
                 std::optional<PgBind> tables =
                     a.contains( "table_names" ) && !a.at( "table_names" ).is_null()
-                        ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ) )
+                        ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ).as( "table_names" ) )
                         : std::nullopt;
                 if( exec )
                     return agentRow( db, "fractal_agent_data_analyst", {
@@ -305,10 +305,10 @@ namespace fsqlmcp
                         // The engine's own auto_execute defaults to FALSE:
                         // the opt-in has to be forwarded explicitly, or the engine
                         // would only generate the SQL and never run it.
-                        PgBind::s( "boolean", "true" ) } );
+                        PgBind::s( "boolean", "true" ).as( "auto_execute" ) } );
                 Json r = agentRow( db, "fractal_sql_agent", {
                     PgBind::s( "text", a.at( "question" ).get<std::string>() ), tables,
-                    bindIf( a, "max_retries", "int4" ), PgBind::s( "boolean", "false" ) } );
+                    bindIf( a, "max_retries", "int4" ), PgBind::s( "boolean", "false" ).as( "auto_execute" ) } );
                 if( r.is_object() ) { r["auto_execute"] = false; r["analysis"] = nullptr; }
                 return r; } } );
         t.back().description = std::string("The horizontal catch-all: NL question -> fractal_sql_agent (NL->SQL->"
@@ -420,15 +420,15 @@ namespace fsqlmcp
         t.push_back( ToolSpec{ "fractal_sql_agent", "agency", ToolClass::Expensive,
             { Str("question",true,"Natural-language question."), StrArray("table_names",false,"Tables to scope to."),
               Int("max_retries",false,"Self-correction retries.",2),
-              Bool_("auto_execute",false,"NEVER defaults to true — explicit opt-in to run the generated SQL under this connection's role.",false) },
+              Bool_("auto_execute",false,"NEVER defaults to true — explicit opt-in to run the generated SQL under this connection's role. The operator setting fractalsql.auto_execute can refuse execution ('off') or stop the generated statement from calling the model ('strict').",false) },
             std::nullopt, false, false,
             [&db]( const Json& a, CallCtx& ) { return agentRow( db, "fractal_sql_agent", {
                 PgBind::s( "text", a.at( "question" ).get<std::string>() ),
                 a.contains( "table_names" ) && !a.at( "table_names" ).is_null()
-                    ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ) )
+                    ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ).as( "table_names" ) )
                     : std::nullopt,
                 bindIf( a, "max_retries", "int4" ),
-                PgBind::s( "boolean", a.value( "auto_execute", false ) ? "true" : "false" ) } ); } } );
+                PgBind::s( "boolean", a.value( "auto_execute", false ) ? "true" : "false" ).as( "auto_execute" ) } ); } } );
         t.back().description = std::string("Self-correcting NL->SQL agent: generates a validated statement, "
             "retries on failure with the failure fed back, optionally executes. Returns {generated_sql, "
             "execution_status, retry_count, result_json}. auto_execute is NEVER defaulted true by this tool "

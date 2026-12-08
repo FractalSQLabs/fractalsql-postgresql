@@ -292,12 +292,24 @@
 #                      own calls with NULL, an empty string, a huge number, a malformed JSON
 #                      fragment, an argument dropped, an argument NULLed; no worker may crash.
 #                                                                                      ~2m
+#   76  work_limits    the host's work limits: the engine holds them process-wide and reads them
+#                      once, when the extension is loaded, so they are set in the postmaster's
+#                      environment and the cluster is restarted to pick them up. A lowered limit
+#                      refuses the search it would otherwise run.                       ~15s
+#   77  work_limits_raise  a work limit RAISED from the environment is the limit in force: the
+#                      fingerprint call the default limit refuses (n_bits x dim past 2^28) is
+#                      accepted under a raised limit (2^30), and a value the engine refuses leaves
+#                      the default standing.                                                ~15s
+#   78  work_limit_record  the work limits in force are recorded in the audit chain, so a change of
+#                      a bound is attributable from the chain alone: one entry per limit whose
+#                      value differs from its default, naming the limit, the value, the default
+#                      and the ceiling, written with the chain's first entry.               ~15s
 #
 # Gate sets:
 #   QUICK   = 01 02                                   post-edit sanity loop
 #   DEFAULT = 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 22 23  pre-push / CI (one major)
 #             24 25 26 27 28 29 30 31 32 33 38 39 40 41 42 43 44 45 46 47 48 50 52
-#             63 64 65 66 67
+#             53 54 55 56 57 58 59 60 61 63 64 65 66 67 68 69 70 72 73 74 75 76 77
 #   FUZZ    = 21 49                                    --fuzz, not part of DEFAULT (adds real wall-time)
 #   MCP     = 01 33 38 40 41 42 50 52                  --gate mcp: the MCP server gates only
 #                                                       (with --fault, gate 51 joins it)
@@ -382,6 +394,23 @@ cd "$HERE"
 export FRACTALSQL_LEDGER_ALLOW_DESTRUCTIVE="${FRACTALSQL_LEDGER_ALLOW_DESTRUCTIVE:-1}"
 export FSQL_REASONING_REQUIRE_SIGNATURE="${FSQL_REASONING_REQUIRE_SIGNATURE:-0}"
 
+# The postmaster reads PGPORT/PGDATESTYLE/PGCLIENTENCODING out of its own
+# environment at startup (upstream guc.c's InitializeGUCOptionsFromEnvironment)
+# and an EMPTY value there is a hard FATAL before postgresql.conf is even
+# read: "FATAL: invalid value for parameter "port": """. A caller whose
+# shell exports PGPORT="" (an easy way to "clear" a variable) would
+# therefore find that initdb and every pg_ctl start fail outright. An empty
+# value is indistinguishable from unset as far as the server is concerned,
+# so drop it. The gates' own client connections set PGPORT per-command
+# (PGHOST=... PGPORT=... psql ...), so nothing here depends on the
+# ambient value.
+for _fsql_env_var in PGPORT PGDATESTYLE PGCLIENTENCODING; do
+  if [ -n "${!_fsql_env_var+x}" ] && [ -z "${!_fsql_env_var}" ]; then
+    unset "$_fsql_env_var"
+  fi
+done
+unset _fsql_env_var
+
 # Canonical (symlink-resolved) tmp root. fractalsql-core's
 # fsql_load_reasoning() deliberately rejects any plugin path where
 # realpath(path) != path -- a defense against symlink pivots (see its
@@ -429,7 +458,7 @@ fsql_pg_dlsuffix() {
   return 0
 }
 
-DEFAULT_GATES=(01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 28 29 30 31 32 33 38 39 40 41 42 43 44 45 46 47 48 50 52 53 54 55 56 57 58 59 60 61 63 64 65 66 67 68 69 70 72 73 74)
+DEFAULT_GATES=(01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 28 29 30 31 32 33 38 39 40 41 42 43 44 45 46 47 48 50 52 53 54 55 56 57 58 59 60 61 63 64 65 66 67 68 69 70 72 73 74 75 76 77 78)
 QUICK_GATES=(01 02)
 FUZZ_GATES=(21 49)
 MCP_GATES=(01 33 38 40 41 42 50 52)
@@ -1345,36 +1374,52 @@ gate_01_build() {
   # PATH, e.g. a PG_BINDIR override pointing outside PATH. A no-op clean
   # here leaves stale .o files for the real build to (wrongly) reuse.
   make clean PG_CONFIG="$bin/pg_config" >/dev/null 2>&1
-  local cov_arg=""
+  # The make arguments are collected in an array, because a value with a
+  # space in it -- COPT="-arch arm64" -- has to reach make as ONE
+  # argument. Left in a plain string and expanded unquoted, the shell
+  # splits it and make reads the second word as a target to build.
+  local make_args=()
   # with_llvm=no: PGXS's separate JIT-bitcode compile (clang -emit-llvm)
   # shares PG_CPPFLAGS with the .o compile, so it also picks up
   # --coverage and (on this toolchain) clobbers gcc's just-written
   # fractalsql.gcno with an incompatible clang-format one afterward.
   # Bitcode is a runtime-JIT concern, irrelevant to a coverage run.
-  [[ "$COVERAGE" -eq 1 ]] && cov_arg="COVERAGE=1 with_llvm=no"
-  local san_arg=""
+  [[ "$COVERAGE" -eq 1 ]] && make_args+=(COVERAGE=1 with_llvm=no)
   # Confirmed on real hardware (this sandbox): unlike COVERAGE, ASan/UBSan
   # don't need with_llvm=no -- the JIT-bitcode compile picks up the same
   # -fsanitize= flags and builds cleanly (no .gcno-class file conflict,
   # since sanitizers don't produce their own on-disk artifacts the way
   # gcov does), so it's left enabled here.
-  [[ "$ASAN" -eq 1 ]]  && san_arg="ASAN=1"
-  [[ "$UBSAN" -eq 1 ]] && san_arg="UBSAN=1"
+  [[ "$ASAN" -eq 1 ]]  && make_args+=(ASAN=1)
+  [[ "$UBSAN" -eq 1 ]] && make_args+=(UBSAN=1)
   # FAULT_INJECT=1: test builds only -- compiles in src/fsql_fault.h so gate
   # 47 can fail individual SPI/core calls. The shipped build never sets it.
-  local fi_arg="FAULT_INJECT=1"
-  if make $cov_arg $san_arg $fi_arg PG_CONFIG="$bin/pg_config" >/tmp/fractalsql_bt_build_$v.log 2>&1 && [[ -f "fractalsql$FSQL_DLSUFFIX" ]]; then
+  make_args+=(FAULT_INJECT=1)
+  # The architecture is the Makefile's business: it names the one the
+  # vendored core archive was built for, and drops any "-arch <name>"
+  # pairs the PostgreSQL's own PGXS hands it (the EDB per-major macOS
+  # archives are built for two at once).
+  local build_log="/tmp/fractalsql_bt_build_$v.log"
+  if make ${make_args[@]+"${make_args[@]}"} PG_CONFIG="$bin/pg_config" >"$build_log" 2>&1 && [[ -f "fractalsql$FSQL_DLSUFFIX" ]]; then
     pass "01 build (PG$v)"
   else
-    fail "01 build (PG$v) — see /tmp/fractalsql_bt_build_$v.log"
-    grep -iE "error:" "/tmp/fractalsql_bt_build_$v.log" | head -3 | sed 's/^/         /'
+    fail "01 build (PG$v) — see $build_log"
+    # What went wrong: the compiler's own message, the linker's, or
+    # make's ("No rule to make target", "Error 1"). Make's own words are
+    # the ones a narrow grep misses most easily, so they are matched
+    # here too; the tail of the log is the fallback. A search path that
+    # does not exist is only a warning, and it can be a long list of
+    # them, so those are dropped rather than crowding out the error.
+    { grep -iE "error:|error [0-9]|no rule to make|undefined symbol|ld: " "$build_log" \
+        | grep -viE "search path .* not found" \
+      || tail -8 "$build_log"; } | head -6 | sed 's/^/         /'
   fi
   return 0
 }
 
 gate_02_smoke() {
   local ver; ver=$("${PSQL[@]}" -c "SELECT fractal_version();" 2>&1)
-  [[ "$ver" = "2.0.23" ]] && pass "02 smoke: version=$ver" || fail "02 smoke: version='$ver' (want 2.0.23)"
+  [[ "$ver" = "2.0.24" ]] && pass "02 smoke: version=$ver" || fail "02 smoke: version='$ver' (want 2.0.24)"
   # fractal_sfs_converge convergence: cosine similarity to query ~1
   local r; r=$("${PSQL[@]}" -c "
      WITH q AS (SELECT fractal_sfs_converge(ARRAY[0.6,0.8]::float8[],100,50,2) AS v)
@@ -4307,7 +4352,7 @@ gate_70_domain_agents() {
   # embed endpoint (as gate 61 does).
   pg_swap_plugin "$EMBED" >/dev/null || { fail "70 domain_agents: the embed plugin swap did not take effect"; return; }
   pg_set_guc fractalsql.http_embed_url "'http://unused/embeddings'" "http://unused/embeddings" \
-    || { fail "70 domain_agents: http_embed_url GUC did not take effect"; return; }
+    || { fail "70 domain_agents: http_embed_url GUC did not take effect"; pg_swap_plugin "$MOCK" >/dev/null; return; }
   "${PSQL[@]}" -c "
      DROP TABLE IF EXISTS bt_da_catalog;
      CREATE TABLE bt_da_catalog (id int PRIMARY KEY, emb float8[]);
@@ -4488,6 +4533,8 @@ gate_70_domain_agents() {
   r=$("${PSQL[@]}" -c "SELECT diversity_quotient IS NOT NULL FROM fractal_agent_feedback_audit('bt_da_catalog','emb',ARRAY[0.5,0.5,0.5]::float8[],'bt_da_warmup','emb',8,3);" 2>&1)
   [ "$r" = "t" ] && pass "70 domain_agents: feedback_audit computes a diversity quotient" \
                   || fail "70 domain_agents: feedback_audit='$r'"
+  # later gates expect the default mock plugin
+  pg_swap_plugin "$MOCK" >/dev/null
 }
 
 # 69 rename: the two-argument fractal_search was renamed fractal_sfs_converge. There is no alias: the old call does not exist, and the
@@ -5716,7 +5763,7 @@ FSQL_TBL_ROWS
   local k
   for k in http_url http_token http_model http_allow_plaintext http_embed_url http_embed_model http_think \
            http_think_provider http_native_url http_response_mode http_num_ctx text_to_sql_max_attempts text_to_sql_allowed_statements \
-           text_to_sql_use_review; do
+           text_to_sql_use_review auto_execute; do
     "${PSQL[@]}" -c "ALTER SYSTEM RESET fractalsql.$k;" >/dev/null 2>&1 </dev/null
   done
   "${PSQL[@]}" -c "SELECT pg_reload_conf();" >/dev/null 2>&1 </dev/null
@@ -6721,6 +6768,158 @@ gate_28_review_isolation() {
   unset FSQL_REASONING_HTTP_RESPONSE_MODE
   restart_pg || fail "28 review_isolation: could not restart cluster to restore the clean baseline environment"
   pg_swap_plugin "$MOCK" >/dev/null
+  return 0
+}
+
+# 76 work_limits: the host's work limits. The engine holds them
+# process-wide and reads them once, when the extension is loaded, so
+# they are set in the postmaster's environment and the cluster is
+# restarted to pick them up.
+gate_76_work_limits() {
+  local r rc
+  restart_pg_limits() {
+    "$BIN/pg_ctl" -D "$DATADIR" -m fast stop >/dev/null 2>&1
+    "$BIN/pg_ctl" -D "$DATADIR" -w -l "$DATADIR/log" \
+       -o "-p $PORT -k $SOCKDIR -c listen_addresses='' -c shared_preload_libraries=$SO" \
+       start >/tmp/fractalsql_bt_gate76_restart.log 2>&1
+    return
+  }
+  # the default limit allows the search
+  r=$("${PSQL[@]}" -c "SELECT fractal_sfs_converge(ARRAY[0.1,0.2,0.3,0.4]);" 2>&1); rc=$?
+  if [ "$rc" -eq 0 ]; then
+    pass "76 work_limits: the default limit allows the search"
+  else
+    fail "76 work_limits: the default limit refused the search (rc=$rc): ${r:0:160}"
+  fi
+  # a lowered limit refuses it: the postmaster is restarted with the variable
+  export FRACTALSQL_SEARCH_WORK_LIMIT=1
+  if ! restart_pg_limits; then
+    fail "76 work_limits: could not restart the cluster with FRACTALSQL_SEARCH_WORK_LIMIT=1"
+    unset FRACTALSQL_SEARCH_WORK_LIMIT
+    restart_pg_limits
+    return 0
+  fi
+  r=$("${PSQL[@]}" -c "SELECT fractal_sfs_converge(ARRAY[0.1,0.2,0.3,0.4]);" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ] && grep -F <<< "$r" -q -- "too large"; then
+    pass "76 work_limits: a lowered work limit refuses the search"
+  else
+    fail "76 work_limits: a lowered work limit did not refuse the search (rc=$rc): ${r:0:160}"
+  fi
+  # restore a clean postmaster environment for the later gates
+  unset FRACTALSQL_SEARCH_WORK_LIMIT
+  restart_pg_limits || fail "76 work_limits: could not restart the cluster to restore the clean baseline environment"
+  return 0
+}
+
+# 77 work_limits_raise: a work limit RAISED from the environment is the
+# limit in force. The engine holds the limits process-wide and reads them
+# once, when the extension is loaded, so they are set in the postmaster's
+# environment and the cluster is restarted to pick them up.
+# The probe is the fingerprint, whose cost is n_bits x dim: 70000 bits
+# over 4096 values is past the default limit (2^28) and inside a raised
+# one (2^30), so the same call is refused by the default and accepted by
+# the raised limit. A value the engine refuses leaves the default
+# standing, so the call stays refused.
+gate_77_work_limits_raise() {
+  local r rc
+  restart_pg_limits_raise() {
+    "$BIN/pg_ctl" -D "$DATADIR" -m fast stop >/dev/null 2>&1
+    "$BIN/pg_ctl" -D "$DATADIR" -w -l "$DATADIR/log" \
+       -o "-p $PORT -k $SOCKDIR -c listen_addresses='' -c shared_preload_libraries=$SO" \
+       start >/tmp/fractalsql_bt_gate77_restart.log 2>&1
+    return
+  }
+  local q="SELECT octet_length(fractal_state_fingerprint(ARRAY(SELECT 0.5::float8 FROM generate_series(1,4096)), 70000, 0.0));"
+  # the default limit refuses the call, and says which limit refused it
+  r=$("${PSQL[@]}" -c "$q" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ] && grep -F <<< "$r" -q -- "must not exceed 268435456"; then
+    pass "77 work_limits_raise: the default limit refuses the fingerprint"
+  else
+    fail "77 work_limits_raise: the default limit did not refuse the fingerprint (rc=$rc): ${r:0:160}"
+  fi
+  # a raised limit accepts it: the postmaster is restarted with the variable
+  export FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824
+  if ! restart_pg_limits_raise; then
+    fail "77 work_limits_raise: could not restart the cluster with FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824"
+    unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+    restart_pg_limits_raise
+    return 0
+  fi
+  r=$("${PSQL[@]}" -c "$q" 2>&1); rc=$?
+  if [ "$rc" -eq 0 ] && [ "$r" = "8750" ]; then
+    pass "77 work_limits_raise: a raised fingerprint work limit accepts the call the default refuses"
+  else
+    fail "77 work_limits_raise: a raised fingerprint work limit did not accept the call (rc=$rc): ${r:0:160}"
+  fi
+  # a value the engine refuses leaves the default standing
+  export FRACTALSQL_FINGERPRINT_WORK_LIMIT=notanumber
+  if ! restart_pg_limits_raise; then
+    fail "77 work_limits_raise: could not restart the cluster with an invalid FRACTALSQL_FINGERPRINT_WORK_LIMIT"
+    unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+    restart_pg_limits_raise
+    return 0
+  fi
+  r=$("${PSQL[@]}" -c "$q" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ] && grep -F <<< "$r" -q -- "must not exceed 268435456"; then
+    pass "77 work_limits_raise: a limit the engine refuses leaves the default standing"
+  else
+    fail "77 work_limits_raise: a limit the engine refuses changed the default (rc=$rc): ${r:0:160}"
+  fi
+  # restore a clean postmaster environment for the later gates
+  unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+  restart_pg_limits_raise || fail "77 work_limits_raise: could not restart the cluster to restore the clean baseline environment"
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# Gate 78 work_limit_record: the work limits in force are recorded in the audit chain, so a change of a bound is
+# attributable from the chain alone. One entry per limit whose value differs from its default, naming the limit, the
+# value, the default and the ceiling. The record is written with the first entry the chain takes, and only once per
+# database.
+# ---------------------------------------------------------------------------------------------------------------------------
+gate_78_work_limit_record() {
+  local lib r
+  restart_pg_limits_record() {
+    "$BIN/pg_ctl" -D "$DATADIR" -m fast stop >/dev/null 2>&1
+    "$BIN/pg_ctl" -D "$DATADIR" -w -l "$DATADIR/log" \
+       -o "-p $PORT -k $SOCKDIR -c listen_addresses='' -c shared_preload_libraries=$SO" \
+       start >/tmp/fractalsql_bt_gate78_restart.log 2>&1
+    return
+  }
+  # The chain is enterprise-gated, so the tier is loaded first (the same two GUCs gate 64 uses).
+  lib=$(pg_ent_lib) || { fail "78 work_limit_record: no enterprise core (the mock core did not build)"; return; }
+  pg_set_guc fractalsql.enterprise_lib "'$lib'" "$lib" \
+    || { fail "78 work_limit_record: could not point enterprise_lib at the core"; return; }
+  pg_set_guc fractalsql.enterprise_require_signature "'off'" "off" \
+    || { fail "78 work_limit_record: could not turn the signature requirement off"; return; }
+  # A raised limit, so the record has something to say: the postmaster is restarted with the variable, because the
+  # limits are read once, when the extension loads.
+  export FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824
+  if ! restart_pg_limits_record; then
+    fail "78 work_limit_record: could not restart the cluster with FRACTALSQL_FINGERPRINT_WORK_LIMIT"
+    unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+    restart_pg_limits_record
+    return 0
+  fi
+  # The chain's first entry carries the limits in force.
+  "${PSQL[@]}" -c "SELECT fractal_audit_log('decision','{\"a\":1}');" >/dev/null 2>&1
+  r=$("${PSQL[@]}" -tAc "SELECT count(*) FROM fractalsql_ledger WHERE kind = 2 AND convert_from(blob,'UTF8') LIKE '%\"type\":\"work_limit\"%';" 2>&1)
+  if [ "$r" = "1" ]; then
+    pass "78 work_limit_record: the work limits in force are recorded in the audit chain"
+  else
+    fail "78 work_limit_record: the chain holds no work_limit record (count: ${r:0:160})"
+  fi
+  # The record names the limit, the value in force, the default and the ceiling.
+  r=$("${PSQL[@]}" -tAc "SELECT convert_from(blob,'UTF8') FROM fractalsql_ledger WHERE kind = 2 AND convert_from(blob,'UTF8') LIKE '%\"type\":\"work_limit\"%';" 2>&1)
+  if grep -F <<< "$r" -q -- '"limit":"fingerprint_work","value":1073741824,"default":268435456,"ceiling":4294967296'; then
+    pass "78 work_limit_record: the record names the limit, the value, the default and the ceiling"
+  else
+    fail "78 work_limit_record: the record does not name the bounds: ${r:0:200}"
+  fi
+  # restore a clean postmaster environment and the tier for the later gates
+  unset FRACTALSQL_FINGERPRINT_WORK_LIMIT
+  restart_pg_limits_record || fail "78 work_limit_record: could not restart the cluster to restore the clean baseline environment"
+  "${PSQL[@]}" -c "ALTER SYSTEM RESET fractalsql.enterprise_lib; ALTER SYSTEM RESET fractalsql.enterprise_require_signature; SELECT pg_reload_conf();" >/dev/null 2>&1
   return 0
 }
 
@@ -7968,18 +8167,20 @@ gate_38_mcp_https() {
     tail -25 "$TMPROOT/fractalsql_bt_mcp38_build.log" | sed 's/^/         /'
     fail "38 mcp_https (mcp/Makefile build failed -- see $TMPROOT/fractalsql_bt_mcp38_build.log)"; return 0
   fi
-  local port cert key
+  local port cert key cnf
   port=18953
   cert="$TMPROOT/fractalsql_bt_https_cert.pem"
   key="$TMPROOT/fractalsql_bt_https_key.pem"
+  # A real config file, not /dev/null: openssl needs a [req] section to
+  # build the request at all, and the one macOS ships (LibreSSL) refuses
+  # an empty config where OpenSSL happens to tolerate it. Same minimal
+  # recipe the smoke client uses for its second pair.
+  cnf="$TMPROOT/fractalsql_bt_https_openssl.cnf"
+  printf '[req]\ndistinguished_name = dn\nprompt = no\n[dn]\n' > "$cnf"
   if ! openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-        -subj "/CN=127.0.0.1" -config /dev/null \
+        -subj "/CN=127.0.0.1" -config "$cnf" \
         -keyout "$key" -out "$cert" >/dev/null 2>&1 \
      || [[ ! -s "$cert" || ! -s "$key" ]]; then
-    # Some openssl builds need a real config file; fall back to the
-    # driver's own minimal-config recipe (it generates a second pair the
-    # same way, so a bare -config /dev/null that fails here fails there
-    # too -- both halves skip-as-pass consistently).
     skip "38 mcp_https (openssl self-signed generation failed)"; return 0
   fi
   local out rc=0
@@ -9673,6 +9874,83 @@ gate_74_option_edges() {
   fi
 }
 
+# ---------------------------------------------------------------------------------------------------------------------------
+# Gate 75 generated_sql: a statement the model wrote may read (and, in select_insert_update mode, insert and update), but it
+# may not change FractalSQL's state -- by name, through a function that wraps one, or with a DELETE hidden in a CTE.
+# ---------------------------------------------------------------------------------------------------------------------------
+gs_agent() {   # $1 = the statement the model "writes"; prints "<execution_status>|<result_json>"
+  echo "$1" > /tmp/fractalsql_bt_sql.txt
+  "${PSQL[@]}" -F '|' -c "SELECT execution_status, coalesce(result_json::text,'') FROM fractal_sql_agent('q', ARRAY['bt_gs'], 1, true);" 2>&1 </dev/null
+}
+
+gs_expect() {   # $1 = statement, $2 = expected status, $3 = text the result must carry, $4 = label
+  local r; r=$(gs_agent "$1")
+  if [[ "$r" == "$2|"* && "$r" == *"$3"* ]]; then pass "75 generated_sql: $4"
+  else fail "75 generated_sql: $4 -- got '${r:0:200}'"; fi
+}
+
+gate_75_generated_sql() {
+  local out
+  # the "model's" statements come from the default mock plugin, whatever ran before
+  pg_swap_plugin "$MOCK" >/dev/null
+  "${PSQL[@]}" >/dev/null 2>&1 <<'SQL'
+DROP TABLE IF EXISTS bt_gs, bt_gs_audited CASCADE;
+CREATE TABLE bt_gs(id int PRIMARY KEY, v float8[]);
+INSERT INTO bt_gs SELECT i, ARRAY[i, 1, 0]::float8[] FROM generate_series(1, 20) i;
+SELECT fractal_index_create('bt_gs', 'v', '{"name":"bt_gs_ix","nlist":2}');
+CREATE OR REPLACE FUNCTION bt_gs_drop() RETURNS boolean LANGUAGE sql AS $$ SELECT fractal_index_drop('bt_gs_ix') $$;
+CREATE OR REPLACE FUNCTION bt_gs_pause() RETURNS void LANGUAGE sql AS $$ SELECT fractal_vectorizer_pause(999999) $$;
+CREATE TABLE bt_gs_audited(id int);
+CREATE OR REPLACE FUNCTION bt_gs_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM fractal_diversify_disable(); RETURN NEW; END $$;
+CREATE TRIGGER bt_gs_t BEFORE INSERT ON bt_gs_audited FOR EACH ROW EXECUTE FUNCTION bt_gs_trg();
+SQL
+  gs_expect "SELECT count(*) FROM bt_gs"          success "executed"            "a read runs"
+  gs_expect "SELECT fractal_index_drop('bt_gs_ix')" validation_failed "fractal_index_drop" "an index drop is refused by name (select)"
+  gs_expect "SELECT bt_gs_drop()"                 execution_failed "not available to generated SQL" "an index drop through a wrapper is refused when it runs"
+  gs_expect "SELECT bt_gs_pause()"                execution_failed "not available to generated SQL" "a vectorizer change through a wrapper is refused when it runs"
+  # the refusal lasts only as long as the generated statement: the same session calls the wrapper itself afterwards
+  echo "SELECT bt_gs_drop()" > /tmp/fractalsql_bt_sql.txt
+  out=$("${PSQL[@]}" -c "SELECT execution_status FROM fractal_sql_agent('q', ARRAY['bt_gs'], 1, true);" -c "SELECT bt_gs_drop();" 2>&1 </dev/null)
+  if [[ "$out" == $'execution_failed\nt' ]]; then pass "75 generated_sql: the caller can still make the same call afterwards"
+  else fail "75 generated_sql: the caller's own call after a refusal -- got '${out:0:200}'"; fi
+
+  pg_set_guc fractalsql.text_to_sql_allowed_statements "'select_insert_update'" "select_insert_update" \
+    || { fail "75 generated_sql: GUC did not take effect"; return 0; }
+  gs_expect "SELECT fractal_index_create('bt_gs','v','{\"name\":\"bt_gs_two\"}')" validation_failed "fractal_index_create" "the function list applies in select_insert_update mode"
+  gs_expect "WITH d AS (DELETE FROM bt_gs RETURNING id) SELECT count(*) FROM d" validation_failed "deletes rows" "a DELETE inside a CTE is refused in select_insert_update mode"
+  gs_expect "UPDATE bt_gs SET v = v"              executed ""                   "an UPDATE still runs in select_insert_update mode"
+  gs_expect "INSERT INTO bt_gs_audited VALUES (1)" executed ""                  "a trigger on the user's table may still call FractalSQL"
+  pg_set_guc fractalsql.text_to_sql_allowed_statements "'select'" "select"
+  # fractalsql.auto_execute: off refuses a request to run, strict refuses a statement to be run that reaches the model
+  "${PSQL[@]}" -c "CREATE OR REPLACE FUNCTION bt_gs_ask() RETURNS text LANGUAGE sql AS \$\$ SELECT fractal_reason('q') \$\$;" >/dev/null 2>&1
+  out=$("${PSQL[@]}" -c "SELECT fractal_config_get('auto_execute');" 2>&1)
+  [[ "$out" = "on" ]] && pass "75 generated_sql: auto_execute defaults to on" || fail "75 generated_sql: default auto_execute: $out"
+  out=$("${PSQL[@]}" -c "ALTER SYSTEM SET fractalsql.auto_execute = 'sometimes';" 2>&1)
+  [[ "$out" == *"invalid value"* ]] && pass "75 generated_sql: an unknown auto_execute value is refused" || fail "75 generated_sql: bad value: ${out:0:140}"
+  out=$("${PSQL[@]}" -c "SET fractalsql.auto_execute = 'on';" 2>&1)
+  [[ "$out" == *"cannot be changed"* || "$out" == *"permission denied"* ]] && pass "75 generated_sql: a session cannot change auto_execute" || fail "75 generated_sql: session SET: ${out:0:140}"
+  pg_set_guc fractalsql.auto_execute "'off'" "off" || { fail "75 generated_sql: auto_execute=off did not take effect"; return 0; }
+  out=$(gs_agent "SELECT count(*) FROM bt_gs")
+  [[ "$out" == *"execution is disabled"* ]] && pass "75 generated_sql: off refuses a request to run" || fail "75 generated_sql: off: ${out:0:160}"
+  out=$("${PSQL[@]}" -c "SELECT execution_status FROM fractal_sql_agent('q', ARRAY['bt_gs'], 1, false);" 2>&1)
+  [[ "$out" = "success" ]] && pass "75 generated_sql: off still returns validated SQL" || fail "75 generated_sql: off without execution: ${out:0:160}"
+  pg_set_guc fractalsql.auto_execute "'strict'" "strict" || { fail "75 generated_sql: auto_execute=strict did not take effect"; return 0; }
+  gs_expect "SELECT fractal_reason('q')" validation_failed "calls the model" "strict refuses a statement that calls the model"
+  gs_expect "SELECT bt_gs_ask()"         execution_failed "not available to generated SQL" "strict refuses a model call through a function when it runs"
+  gs_expect "SELECT count(*) FROM bt_gs" success "executed" "strict still runs an ordinary read"
+  echo "SELECT fractal_reason('q')" > /tmp/fractalsql_bt_sql.txt
+  out=$("${PSQL[@]}" -c "SELECT execution_status FROM fractal_sql_agent('q', ARRAY['bt_gs'], 1, false);" 2>&1)
+  [[ "$out" = "success" ]] && pass "75 generated_sql: strict does not govern a call that is not run" || fail "75 generated_sql: strict without execution: ${out:0:160}"
+  pg_set_guc fractalsql.auto_execute "'on'" "on"
+  "${PSQL[@]}" -c "ALTER SYSTEM RESET fractalsql.auto_execute;" -c "SELECT pg_reload_conf();" >/dev/null 2>&1
+  gs_expect "SELECT bt_gs_ask()" success "executed" "on runs a statement that calls the model"
+  "${PSQL[@]}" -c "DROP FUNCTION IF EXISTS bt_gs_ask();" >/dev/null 2>&1
+  out=$("${PSQL[@]}" -c "SELECT count(*) FROM bt_gs;" 2>&1)
+  [[ "$out" = "20" ]] && pass "75 generated_sql: no row was deleted" || fail "75 generated_sql: rows after the run: $out"
+  "${PSQL[@]}" -c "DROP TABLE IF EXISTS bt_gs, bt_gs_audited CASCADE; DROP FUNCTION IF EXISTS bt_gs_drop(), bt_gs_pause(), bt_gs_trg();" >/dev/null 2>&1
+  return 0
+}
+
 run_major() {
   local v="$1"; shift
   local gates=("$@")
@@ -9700,7 +9978,7 @@ run_major() {
   local need_db=0
   for g in "${gates[@]}"; do
     case "$g" in
-      02|03|04|05|06|07|08|09|10|11|12|13|14|15|16|17|18|19|20|22|23|24|25|26|27|28|29|30|31|32|33|41|43|44|45|46|47|50|51|52|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74) need_db=1 ;;
+      02|03|04|05|06|07|08|09|10|11|12|13|14|15|16|17|18|19|20|22|23|24|25|26|27|28|29|30|31|32|33|41|43|44|45|46|47|50|51|52|55|56|57|58|59|60|61|62|63|64|65|66|67|68|69|70|71|72|73|74|75|76|77|78) need_db=1 ;;
       *) ;;   # 01/21/38/39/40/42 (and 41's DB-less leg) run standalone above -- intentional no-op
     esac
   done
@@ -9776,6 +10054,10 @@ run_major() {
         72) gate_72_enterprise_signature_real ;;
         73) gate_73_index_refusals ;;
         74) gate_74_option_edges ;;
+        75) gate_75_generated_sql ;;
+        76) gate_76_work_limits ;;
+        77) gate_77_work_limits_raise ;;
+        78) gate_78_work_limit_record ;;
         41) gate_41_db_live ;;
         *) ;;   # 01/21/39/40/42 already ran standalone above (41's DB-less leg too), no-op here by design
       esac

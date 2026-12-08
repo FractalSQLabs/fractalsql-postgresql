@@ -80,6 +80,7 @@ These settings in `postgresql.conf` control the pipeline's behavior:
 | `fractalsql.text_to_sql_max_attempts` | `2` | Shared budget across all rejection types. |
 | `fractalsql.text_to_sql_allowed_statements` | `'select'` | `'select_insert_update'` permits writes; see **Secure it** below. |
 | `fractalsql.text_to_sql_use_review` | `off` | Enable for higher accuracy at the cost of latency. |
+| `fractalsql.auto_execute` | `'on'` | `off`, `on` or `strict`; see **Running generated SQL** below. |
 
 ### Secure it: Authorization vs. Correctness
 **Crucial**: This pipeline is a *correctness* aid, not an *authorization* mechanism. The allowlist and EXPLAIN checks catch shape and schema problems, but they do not replace PostgreSQL grants.
@@ -88,6 +89,28 @@ To secure your Text-to-SQL implementation:
 1. **Dedicated Role**: Create a restricted role (e.g., `fsql_t2s_role`) with `SELECT` grants only on the tables necessary for the use case.
 2. **Execute as Role**: Run the *returned* SQL under this restricted role, not as a superuser.
 3. **RLS**: Enable Row-Level Security to ensure the agent only sees rows the calling user is permitted to access.
+
+### Running generated SQL
+
+`fractal_sql_agent` and `fractal_agent_data_analyst` run a validated statement only when the caller passes `auto_execute => true`. The operator setting `fractalsql.auto_execute` decides what such a request may do (set it with `ALTER SYSTEM` and `pg_reload_conf()`):
+
+| Value | A call that asks for execution |
+| --- | --- |
+| `off` | Refused before the model is called: `execution is disabled`. |
+| `on` (default) | The statement is validated, then run. |
+| `strict` | As `on`, and the statement may not call the model: `fractal_reason`, `fractal_embed` and the functions built on them are refused. The reason is returned to the model for another attempt; if every attempt does it, the status is `validation_failed`. Calls through your own functions are refused while the statement runs. |
+
+A call that does not ask for execution behaves the same in all three: the statement is validated, returned and not run. Your own SQL, `fractal_text_to_sql` and the agents' own model calls are not affected. `strict` limits what generated SQL can spend; it is not a defence against data being sent to the model by SQL you run yourself.
+
+### What generated SQL may not do
+
+A statement the model wrote may read, and in `select_insert_update` mode it may also insert and update. In both modes:
+
+- It is refused when it calls a function that changes state or reaches outside the database by name: `set_config`, `nextval`, the file and large-object functions, and the FractalSQL functions that manage indexes, vectorizers, settings, diversification, the feature store and the audit ledger.
+- It is refused when it creates a table (`SELECT ... INTO`) or deletes rows, including through a data-modifying CTE.
+- When `fractal_sql_agent` runs it, the FractalSQL state-changing functions also refuse calls made through your own functions: `... not available to generated SQL`. Triggers on your tables are not affected.
+
+Your own SQL is not restricted by any of this. SQL that your application takes from `fractal_text_to_sql` and runs itself gets only the checks made before it is returned.
 
 ---
 

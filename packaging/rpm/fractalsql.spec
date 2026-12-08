@@ -12,7 +12,7 @@
 # prebuilt .so from dist/${arch}/fractalsql_pg${pg_major}.so.
 
 Name:           postgresql-%{pg_major}-fractalsql
-Version:        2.0.23
+Version:        2.0.24
 Release:        1%{?dist}
 Summary:        Stochastic Fractal Search extension for PostgreSQL %{pg_major}
 
@@ -116,6 +116,47 @@ install -Dm0644 mcp/manifest.json \
 %{mcpdocdir}/manifest.json
 
 %changelog
+* Mon Dec 07 2026 FractalSQLabs - 2.0.24-1
+- Work limits are configurable: the search, subset, periodogram, fingerprint
+  and geometry bounds are read from the environment when the extension loads
+  (FRACTALSQL_SEARCH_WORK_LIMIT and its siblings), each has a ceiling above
+  its default, and a call that would exceed one is refused before the work
+  starts.
+- The work limits in force are recorded in the audit chain, one entry per
+  limit whose value differs from its default, so a change of bound is
+  attributable from the chain alone.
+- A new auto_execute setting decides what a model-written statement may do:
+  off refuses to run it at all, on (the default) runs it, and strict runs it
+  but refuses the functions that call the model while it runs.
+- A statement the model wrote may read, and it may not change FractalSQL's
+  state: the index, vectorizer, settings, feature-store and ledger functions
+  are refused, by name and through a function that wraps one, and a DELETE
+  inside a data-modifying CTE is refused.
+- A refusal now quotes the bound that is enabled, instead of a fixed number
+  compiled into the extension.
+- Every audit entry carries the actor attribution in the same shape, whatever
+  its type.
+- MCP server: an argument that follows an omitted one is now passed by name,
+  so a call that skips an optional argument no longer sends the arguments
+  after it to the wrong parameter.
+- MCP server: a cancel now reaches only the call the cancelling client made,
+  so two clients using the same request id no longer cancel each other's
+  calls.
+- The auto_execute setting is listed in the server's configuration surface.
+- The engine is updated to core 2026-11-28 and the reasoning provider to
+  1.4.4, for every supported platform.
+- Documentation: a new "What a call may cost" section names every bound, its
+  default and its ceiling, and the generated-SQL guide explains the three
+  auto_execute values and what generated SQL may not do.
+- The demos clean up after themselves: the chunking demo drops the vectorizer
+  and the index it created, and the quant-finance demo drops its snapshot
+  tables.
+- The third-party notices now include fdlibm 5.3, which the updated engine
+  links.
+- Windows builds: the compiler's debug database is written to the build's own
+  output directory and cleared before each build, so a stale one from another
+  toolchain no longer fails the compile.
+
 * Mon Nov 23 2026 FractalSQLabs - 2.0.23-1
 - Indexed vector search: fractal_index_create, _info, _list, _refresh,
   _rebuild, _drop, _ensure and _candidates build and maintain an IVF index

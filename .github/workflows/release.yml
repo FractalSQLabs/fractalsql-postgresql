@@ -139,7 +139,7 @@ jobs:
           VERSION=$(docker exec pg psql -U postgres -tAc \
               "SELECT fractal_version();")
           echo "version: ${VERSION}"
-          test "${VERSION}" = "2.0.23"
+          test "${VERSION}" = "2.0.24"
 
           # Convergence sanity check: query = (0.6, 0.8), objective is
           # cosine distance. Cosine distance is magnitude-invariant,
@@ -420,15 +420,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - name: Install PostgreSQL ${{ matrix.pg }} (Homebrew)
+      - name: Install PostgreSQL ${{ matrix.pg }}
         run: |
           set -euo pipefail
-          # openssl@3 + postgresql@<major>'s own libpq keg: package-darwin.sh
-          # builds the bundled MCP server (mcp/Makefile, pkg-config libpq +
-          # -lssl -lcrypto) right on this runner; without openssl@3 it
-          # ships the tarball MCP-less.
-          brew install postgresql@${{ matrix.pg }} openssl@3
-          echo "$(brew --prefix postgresql@${{ matrix.pg }})/bin" >> "$GITHUB_PATH"
+          # Homebrew disables a formula once the major reaches its upstream
+          # end of life (postgresql@14 on 2026-11-30), so the script falls
+          # back to EDB's per-major archive. It exports PG_BINDIR +
+          # PKG_CONFIG_PATH through $GITHUB_ENV, which reaches the later
+          # steps of the job, not this one.
+          #
+          # PG_RPATH_DIR: where the shipped binaries look for the
+          # libraries they link. The artifact has to find them on the
+          # USER's machine, so this is EDB's macOS install layout -- the
+          # same one scripts/easy_install.sh looks for -- not the
+          # runner's copy of the archive.
+          chmod +x scripts/ci/install_pg_macos.sh
+          PG_MAJOR=${{ matrix.pg }} \
+          PG_RPATH_DIR="/Library/PostgreSQL/${{ matrix.pg }}/lib" \
+            ./scripts/ci/install_pg_macos.sh ${{ matrix.pg }}
 
       - name: Build + package tarball (links vendored pure-C core)
         env:
@@ -437,7 +446,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/package-darwin.sh scripts/macos/install.sh
           # FSQL_REQUIRE_MCP=1: a release tarball without the MCP server is a failure, not a warning.
-          FSQL_REQUIRE_MCP=1 PG_CONFIG="$(brew --prefix postgresql@${{ matrix.pg }})/bin/pg_config" \
+          FSQL_REQUIRE_MCP=1 PG_CONFIG="$PG_BINDIR/pg_config" \
             ./scripts/package-darwin.sh
           ls -l dist/packages
           # Verify the dependent agents extension (platform-independent
@@ -471,8 +480,39 @@ jobs:
           LIBS="$(otool -L "$M" | tail -n +2 | awk '{print $1}')"
           echo "${LIBS}"
           echo "${LIBS}" | grep -q 'openssl@3/lib/libssl' || { echo "FAIL: libssl is not linked dynamically" >&2; exit 1; }
-          if echo "${LIBS}" | grep -v -E '^(/usr/lib/|/System/Library/|.*/opt/openssl@3/lib/lib(ssl|crypto)|.*/opt/postgresql@[0-9]+/lib/)' | grep -q .; then
+          # The libpq the MCP server links may come from Homebrew's keg, or --
+          # for a major Homebrew has disabled -- from the EDB archive, whose
+          # libpq records an @rpath install name and is found through the
+          # binary's own rpath (the EDB macOS install layout, where the
+          # operator's PostgreSQL lives). Both are the operator's own
+          # PostgreSQL, never a system library.
+          if echo "${LIBS}" | grep -v -E '^(/usr/lib/|/System/Library/|.*/opt/openssl@3/lib/lib(ssl|crypto)|.*/opt/postgresql@[0-9]+/lib/|@rpath/libpq)' | grep -q .; then
               echo "FAIL: the MCP server depends on a library other than openssl@3, libpq and the system's own" >&2; exit 1
+          fi
+          echo "${LIBS}" | grep -q 'libpq' || { echo "FAIL: libpq is not linked dynamically" >&2; exit 1; }
+          # An @rpath libpq is found through the binary's own rpath, so that
+          # has to name a PostgreSQL install. A libpq with an absolute install
+          # name needs no rpath.
+          if echo "${LIBS}" | grep -q '^@rpath/libpq'; then
+              # The path is on the line after the load command's header:
+              #   cmd LC_RPATH
+              #   cmdsize 48
+              #   path /Library/PostgreSQL/14/lib (offset 12)
+              # so take the "path" lines rather than the cmdsize that sits
+              # between them.
+              RPATHS="$(otool -l "$M" | awk '$1 == "path" { print $2 }')"
+              echo "rpath: ${RPATHS}"
+              echo "${RPATHS}" | grep -qE '/(opt/postgresql@[0-9]+|Library/PostgreSQL/[0-9]+)/lib' || {
+                  echo "FAIL: the MCP server does not look for libpq in a PostgreSQL install" >&2; exit 1
+              }
+              # The shipped binary finds libpq where the operator's
+              # PostgreSQL keeps it -- the EDB macOS install layout. The
+              # runner has no PostgreSQL installed that way, so stand one
+              # in, pointing at the archive this job built against, and the
+              # binary is exercised exactly as it will be on the operator's
+              # machine.
+              sudo mkdir -p "/Library/PostgreSQL/${{ matrix.pg }}"
+              sudo ln -sfn "${PG_BINDIR%/*}/lib" "/Library/PostgreSQL/${{ matrix.pg }}/lib"
           fi
           "$M" --version
 

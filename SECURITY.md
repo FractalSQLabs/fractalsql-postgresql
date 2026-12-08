@@ -19,6 +19,7 @@ FractalSQL is built on the principle of **Sovereign Data Intelligence**: the bel
 To prevent "hallucination-driven" corruption or unauthorized access, the Agent Tier employs three primary barriers:
 - **The Subtransactional Barrier**: Agents run generated SQL inside internal subtransactions. If a constraint is violated or an error occurs, only the agent's attempt is rolled back. The main session remains intact, allowing the agent to reflect on the error and retry safely.
 - **The Deterministic Allowlist**: A strict GUC-controlled filter (`fractalsql.text_to_sql_allowed_statements`) prevents the generation of destructive SQL (e.g., `DROP TABLE` or `GRANT`) regardless of LLM suggestions.
+- **State Is Off Limits to Generated SQL**: In every statement mode, a statement the model wrote cannot call the functions that change FractalSQL's state, and `fractal_sql_agent` also refuses those calls when they are reached through your own functions. See [What generated SQL may not do](docs/text-to-sql-setup.md#what-generated-sql-may-not-do).
 - **The Visibility Boundary**: Agents are subject to standard PostgreSQL Role-Based Access Control (RBAC) and Row-Level Security (RLS). An agent cannot "see" or "touch" any data that the calling role is not explicitly granted access to.
 
 ### 2. Data Egress Control

@@ -171,12 +171,14 @@ CREATE TABLE vqf_allocation_snapshots (id serial PRIMARY KEY, quarter text, allo
 -- being volatile. See demo/benchmark.sql's own comment on this same
 -- trap. A flat cross join has no nested subquery to hoist -- every
 -- (snapshot, asset) pair gets its own random() call, provably.
+DROP TABLE IF EXISTS vqf_snapshot_raw;
 CREATE TEMP TABLE vqf_snapshot_raw AS
 SELECT gs AS snapshot_id, a.asset_id,
        CASE WHEN random() < 0.35 THEN random() ELSE 0 END AS raw_val
 FROM generate_series(1, 10) gs
 CROSS JOIN vqf_assets a;
 
+DROP TABLE IF EXISTS vqf_snapshot_sums;
 CREATE TEMP TABLE vqf_snapshot_sums AS
 SELECT snapshot_id, GREATEST(sum(raw_val), 1e-9) AS total
 FROM vqf_snapshot_raw

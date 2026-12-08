@@ -42,8 +42,10 @@ SELECT name, table_name, vector_col, format, rows, status, generation FROM fract
 \echo === 4. Search: the index versus the exact scan ===
 \echo Same query, same distances (the index verifies every candidate), far fewer rows scanned:
 SELECT * FROM fractal_search('idx_demo', 'embedding', (SELECT embedding FROM idx_demo WHERE id = 42), 5);
-SELECT * FROM fractal_search('idx_demo', 'embedding', (SELECT embedding FROM idx_demo WHERE id = 42), 5, '{"use_index":false}');
+\echo The "index actually used" check for that search (rows scanned is far below the 2,000 rows):
 SELECT i->'last_search' AS last_search FROM (SELECT fractal_index_info('idx_demo_ix') AS i) s;
+\echo The same query as an exact scan, for comparison:
+SELECT * FROM fractal_search('idx_demo', 'embedding', (SELECT embedding FROM idx_demo WHERE id = 42), 5, '{"use_index":false}');
 
 \echo
 \echo === 5. Rows added after the build are still found (the delta is scanned exactly) ===

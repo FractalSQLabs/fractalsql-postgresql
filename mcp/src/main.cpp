@@ -34,7 +34,7 @@
 using namespace fsqlmcp;
 
 #ifndef FSQL_MCP_VERSION
-#define FSQL_MCP_VERSION "2.0.23"
+#define FSQL_MCP_VERSION "2.0.24"
 #endif
 
 static std::string envOr( const char* name, const std::string& def )

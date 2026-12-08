@@ -37,6 +37,15 @@ case "${ARCH}" in
     *) echo "unknown arch '${ARCH}' — expected arm64 or x86_64" >&2; exit 2 ;;
 esac
 
+# The architecture the extension is built for is the one the vendored core
+# archive was built for, and the Makefile names it (see its architecture
+# section) -- FSQL_PLATFORM below carries that choice to it. The PostgreSQL
+# this extension is built against may have been built for several
+# architectures at once -- the EDB per-major macOS archives are, and their
+# PGXS carries "-arch x86_64 -arch arm64" in the CFLAGS it hands the
+# extension -- which would build a universal .so for a tarball that promises
+# one architecture.
+
 PG_CONFIG="${PG_CONFIG:-pg_config}"
 command -v "${PG_CONFIG}" >/dev/null 2>&1 \
     || { echo "pg_config not found ('${PG_CONFIG}')" >&2; exit 1; }
@@ -131,10 +140,10 @@ else
 fi
 
 echo "== building fractalsql${DLSUFFIX} for PG ${PG_MAJOR} / darwin-${ARCH} (DLSUFFIX=${DLSUFFIX}) =="
-# COPT is appended to both CFLAGS and LDFLAGS by PGXS, so -arch reaches the
-# compile and the link. FSQL_PLATFORM overrides the Makefile's host-derived
-# value so an x86_64 cross build on an arm64 runner still links the
-# darwin-x86_64 vendored archive (not the host's darwin-arm64 one).
+# FSQL_PLATFORM overrides the Makefile's host-derived value so an x86_64
+# cross build on an arm64 runner still links the darwin-x86_64 vendored
+# archive (not the host's darwin-arm64 one), and names the architecture
+# the extension is built for.
 #
 # Cross-compiling (ARCH != host arch): PGXS's own -bundle_loader
 # $(pg_bindir)/postgres can't be used -- Homebrew only installs the
@@ -170,7 +179,7 @@ fi
 # pg_config isn't on PATH, letting stale .o's from another build
 # survive into the link step.
 make clean PG_CONFIG="${PG_CONFIG}" >/dev/null 2>&1 || true
-make FSQL_PLATFORM="${FSQL_PLATFORM}" COPT="-arch ${ARCH}${SDK_OVERRIDE}" PG_CONFIG="${PG_CONFIG}" \
+make FSQL_PLATFORM="${FSQL_PLATFORM}" COPT="${SDK_OVERRIDE}" PG_CONFIG="${PG_CONFIG}" \
     FSQL_DARWIN_XC_LDFLAGS="${XC_LDFLAGS}"
 
 [[ -f "fractalsql${DLSUFFIX}" ]] || { echo "build did not produce fractalsql${DLSUFFIX}" >&2; exit 1; }

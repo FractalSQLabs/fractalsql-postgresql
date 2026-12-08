@@ -274,6 +274,10 @@ The extension needs nothing else. The optional MCP server in the tarball's
 `mcp/` folder uses Homebrew's `openssl@3` and the `libpq` from your Homebrew
 `postgresql@<major>`; if you installed PostgreSQL from Homebrew you already
 have both, otherwise `brew install openssl@3 postgresql@17` (match your major).
+For a major Homebrew no longer serves -- PostgreSQL 14 went out of Homebrew
+when it reached its end of life -- install that major from EDB instead
+(`https://www.enterprisedb.com/downloads/postgres-mac/`) and the MCP server
+finds its `libpq` under `/Library/PostgreSQL/<major>/lib`.
 
 Reasoning provider configuration (the GUCs `easy_install` sets for you in
 Option A) is documented step by step in
