@@ -43,6 +43,16 @@ namespace fsqlmcp
             const auto it = o.find( key );
             return ( it != o.end() && it->is_string() ) ? it->get<std::string>() : std::string();
         }
+
+        // The in-flight and cancelled registries are keyed by the flight key: the
+        // client key and the request id together. The request id is the client's
+        // own text and may hold any character, so the client key's length is
+        // written first: the two parts are then recovered exactly, and no two
+        // (client, request) pairs can name the same key.
+        std::string flightKey( const std::string& clientKey, const std::string& requestId )
+        {
+            return std::to_string( clientKey.size() ) + ":" + clientKey + requestId;
+        }
     }
 
     JsonRpcServer::JsonRpcServer( ServerConfig cfg, std::vector<ToolSpec> tools, ConcurrencyConfig concCfg )
@@ -122,7 +132,7 @@ namespace fsqlmcp
         if( method == "notifications/cancelled" || method == "$/cancel" )
         {
             if( req.contains( "params" ) && req[ "params" ].contains( "requestId" ) )
-                cancel( req[ "params" ][ "requestId" ].dump( -1, ' ', false, Json::error_handler_t::replace ) );
+                cancel( clientKey, req[ "params" ][ "requestId" ].dump( -1, ' ', false, Json::error_handler_t::replace ) );
             return std::nullopt;             // never reply to a notification
         }
         if( isNotification )
@@ -322,14 +332,20 @@ namespace fsqlmcp
 
         // Register the call as in-flight BEFORE the concurrency acquire, so a
         // $/cancel landing on either side of it still finds the call to
-        // interrupt. The registration carries a unique token (the client may
-        // reuse a request id): the token, not the id, is what the cleanup
-        // guard below matches on, so a late cleanup from a previous call can
-        // never unregister or un-cancel a NEWER call that reused the id.
+        // interrupt. The registry is keyed by the flight key -- the client key
+        // and the request id together -- because request ids are the client's
+        // own and two clients may well use the same one: a cancel must reach
+        // only the call the cancelling client made.
+        //
+        // The registration carries a unique token (the client may reuse a
+        // request id): the token, not the id, is what the cleanup guard below
+        // matches on, so a late cleanup from a previous call can never
+        // unregister or un-cancel a NEWER call that reused the id.
+        const std::string flight = flightKey( clientKey, requestId );
         std::uint64_t callToken;
         { std::lock_guard<std::mutex> lk( inflightMu_ );
           callToken = ++nextInflightToken_;
-          inflightIds_[ requestId ] = callToken; }
+          inflightIds_[ flight ] = callToken; }
         ++active_;
         struct ActiveGuard { std::atomic<std::size_t>& a; ~ActiveGuard() { --a; } } activeGuard{ active_ };
 
@@ -359,7 +375,7 @@ namespace fsqlmcp
                 auto ct = cancelled.find( id );
                 if( ct != cancelled.end() && ct->second == token ) cancelled.erase( ct );
             }
-        } inflightGuard{ inflightMu_, inflightIds_, cancelledIds_, requestId, callToken };
+        } inflightGuard{ inflightMu_, inflightIds_, cancelledIds_, flight, callToken };
 
         ConcurrencyManager::Token token = conc_->acquire( spec.toolClass, clientKey );
 
@@ -369,7 +385,7 @@ namespace fsqlmcp
         // era to the legacy one is visible.
         ctx.era = ( opts.era == ProtocolEra::Modern ) ? "modern" : "legacy";
         { std::lock_guard<std::mutex> lk( inflightMu_ );
-          auto ct = cancelledIds_.find( requestId );
+          auto ct = cancelledIds_.find( flight );
           ctx.cancelled = ( ct != cancelledIds_.end() && ct->second == callToken ); }
 
         Json result;
@@ -388,7 +404,7 @@ namespace fsqlmcp
 
         bool cancelledAfter;
         { std::lock_guard<std::mutex> lk( inflightMu_ );
-          auto ct = cancelledIds_.find( requestId );
+          auto ct = cancelledIds_.find( flight );
           cancelledAfter = ( ct != cancelledIds_.end() && ct->second == callToken ); }
         // The in-flight/cancelled entries are removed by inflightGuard's
         // destructor on every exit path from here on (including the throw
@@ -420,17 +436,21 @@ namespace fsqlmcp
         return Prompts::get( strField( params, "name" ), params.value( "arguments", Json::object() ) );
     }
 
-    void JsonRpcServer::cancel( const std::string& requestId )
+    void JsonRpcServer::cancel( const std::string& clientKey, const std::string& requestId )
     {
         {
             std::lock_guard<std::mutex> lk( inflightMu_ );
+            // The flight key, not the request id alone: a cancel reaches only
+            // the call this client made, never another client's call that
+            // happens to be using the same request id.
+            const std::string flight = flightKey( clientKey, requestId );
             // Only mark it if actually in flight (a cancel for an unknown id
             // must not poison the next request that happens to reuse the id).
-            auto it = inflightIds_.find( requestId );
+            auto it = inflightIds_.find( flight );
             if( it == inflightIds_.end() ) return;
             // The mark carries the call's token, so a later call that reuses
             // the request id does not inherit the cancellation.
-            cancelledIds_[ requestId ] = it->second;
+            cancelledIds_[ flight ] = it->second;
         }
         // Interrupt the in-flight statement out-of-band (PQcancel).
         if( cfg_.cancelHook ) cfg_.cancelHook();

@@ -481,6 +481,8 @@ FROM fractal_agent_data_analyst(
 `execution_status`. Guard the LLM-facing `fractal_sql_agent` step with a
 restricted role (see [Safe Agency & Guardrails](#safe-agency--guardrails)).
 
+The operator setting `fractalsql.auto_execute` (`off`, `on`, `strict`) limits what a request to execute may do; see [Running generated SQL](text-to-sql-setup.md#running-generated-sql).
+
 **`auto_execute` defaults to `false`.** Executing
 LLM-generated SQL is an explicit, per-call opt-in at every layer — the
 engine-level function and the MCP tool alike. Without the trailing `true`, the

@@ -39,7 +39,7 @@ namespace fsqlmcp
     static std::optional<PgBind> fvOpt( const Json& a, const char* key )
     {
         if( !a.contains( key ) || a.at( key ).is_null() ) return std::nullopt;
-        return fv( a, key );
+        return fv( a, key ).as( key );
     }
 
     // The vector family: a vector argument travels as a float8[] literal and
@@ -541,8 +541,8 @@ namespace fsqlmcp
                 PgBind::s( "float8[]", vectors::vectorParamToText( a.at( "cov" ), "cov" ) ),
                 PgBind::s( "int4", a.at( "k" ).dump() ),
                 bindIf( a, "seed", "int8" ),
-                PgBind::s( "boolean", a.value( "use_obl", false ) ? "true" : "false" ),
-                PgBind::s( "text", a.value( "diffusion_mode", std::string( "gaussian" ) ) ) } ); } } );
+                PgBind::s( "boolean", a.value( "use_obl", false ) ? "true" : "false" ).as( "use_obl" ),
+                PgBind::s( "text", a.value( "diffusion_mode", std::string( "gaussian" ) ) ).as( "diffusion_mode" ) } ); } } );
         t.back().description = "SFS cardinality-constrained Sharpe-ratio maximizer: the best K assets out of a "
             "large universe without brute-force exponential cost. Returns {sharpe, weights} (<=k nonzero, "
             "non-negative, summing to 1.0).";
@@ -560,8 +560,8 @@ namespace fsqlmcp
                 PgBind::s( "int4", a.at( "k" ).dump() ),
                 bindIf( a, "n_restarts", "int4" ), bindIf( a, "overlap_threshold", "float8" ),
                 bindIf( a, "quality_frac", "float8" ), bindIf( a, "seed", "int8" ),
-                PgBind::s( "boolean", a.value( "use_obl", false ) ? "true" : "false" ),
-                PgBind::s( "text", a.value( "diffusion_mode", std::string( "gaussian" ) ) ) } ); } } );
+                PgBind::s( "boolean", a.value( "use_obl", false ) ? "true" : "false" ).as( "use_obl" ),
+                PgBind::s( "text", a.value( "diffusion_mode", std::string( "gaussian" ) ) ).as( "diffusion_mode" ) } ); } } );
         t.back().description = "Multi-restart diverse-candidate sibling of fractal_optimize_portfolio. Returns "
             "{candidates:[{sharpe,weights}...], n_found}. Enterprise tier — clean 'not loaded' error on Community.";
 
@@ -577,8 +577,8 @@ namespace fsqlmcp
                 PgBind::s( "int4", a.at( "k" ).dump() ),
                 bindIf( a, "n_restarts", "int4" ), bindIf( a, "max_front", "int4" ),
                 bindIf( a, "seed", "int8" ),
-                PgBind::s( "boolean", a.value( "use_obl", false ) ? "true" : "false" ),
-                PgBind::s( "text", a.value( "diffusion_mode", std::string( "gaussian" ) ) ) } ); } } );
+                PgBind::s( "boolean", a.value( "use_obl", false ) ? "true" : "false" ).as( "use_obl" ),
+                PgBind::s( "text", a.value( "diffusion_mode", std::string( "gaussian" ) ) ).as( "diffusion_mode" ) } ); } } );
         t.back().description = "Pareto-front sibling: same restarts, scored by decomposed (return,risk), NSGA-II "
             "crowding-distance truncated. Returns {candidates:[{return,risk,sharpe,weights}...], n_found}. "
             "Enterprise tier.";

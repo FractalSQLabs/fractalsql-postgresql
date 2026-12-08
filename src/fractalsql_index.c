@@ -60,6 +60,7 @@
 #include "fractalsql_vector.h"
 #include "fractalsql_sql.h"
 #include "fsql_precision.h"
+#include "fsql_generated.h"
 
 /* The IVF maths lives in fractalsql-core and the vendored core archive must carry it: the linker
  * extracts an archive member only to resolve an undefined STRONG reference, so a weak reference
@@ -108,6 +109,7 @@ PG_FUNCTION_INFO_V1(fractal_index_candidates);
 #define FI_CALIB_FLOATS   ((size_t) 1 << 28)
 #define FI_FORMAT_VERSION 1
 
+/* 4 entries: one per vector format. The size is the format list's, not a tuning knob. */
 static const char *const FI_FMT_NAME[4] = { "INT8", "INT4", "FP16", "FP32" };
 
 static int
@@ -996,6 +998,7 @@ fi_keep(Jsonb *j, MemoryContext to)
 Datum
 fractal_index_create(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_index_create");
     fi_require_args(fcinfo, 2, "fractal_index_create");
     if (!fi_ivf_available()) ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", FI_NO_CORE_MSG)));
     char *tbl = text_to_cstring(PG_GETARG_TEXT_PP(0)), *col = text_to_cstring(PG_GETARG_TEXT_PP(1));
@@ -1020,6 +1023,7 @@ fractal_index_create(PG_FUNCTION_ARGS)
 Datum
 fractal_index_rebuild(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_index_rebuild");
     fi_require_args(fcinfo, 1, "fractal_index_rebuild");
     if (!fi_ivf_available()) ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", FI_NO_CORE_MSG)));
     char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
@@ -1040,6 +1044,7 @@ fractal_index_rebuild(PG_FUNCTION_ARGS)
 Datum
 fractal_index_drop(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_index_drop");
     fi_require_args(fcinfo, 1, "fractal_index_drop");
     char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
     char *schema; FiMeta m;
@@ -1065,6 +1070,7 @@ fractal_index_drop(PG_FUNCTION_ARGS)
 Datum
 fractal_index_refresh(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_index_refresh");
     fi_require_args(fcinfo, 1, "fractal_index_refresh");
     char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
     char *schema;
@@ -1103,6 +1109,7 @@ fi_calib_text(const char *schema, const char *name)
 Datum
 fractal_index_ensure(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_index_ensure");
     fi_require_args(fcinfo, 2, "fractal_index_ensure");
     if (!fi_ivf_available()) ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", FI_NO_CORE_MSG)));
     fi_ro = true;

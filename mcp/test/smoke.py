@@ -600,6 +600,7 @@ def main():
     pg_env_present = bool(os.environ.get("PGHOST") or os.environ.get("PGDATABASE") or os.environ.get("PGCONN"))
     if pg_env_present:
         run_db_asserts(exe, ok, fails.__setattr__)
+        fails += run_auto_execute_phase(exe, ok)
 
     # ---- 10. CLI-phase gates (one-shot + refusal codes) ----
     fails += run_cli_phase(exe)
@@ -1621,6 +1622,49 @@ def run_cancel_phase(exe):
     return fails
 
 
+def run_auto_execute_phase(exe, ok):
+    """fractalsql.auto_execute is the operator's switch: the default config-write
+    mode may not change it, and with it off the engine refuses a request to run
+    generated SQL even though this server lets the model ask."""
+    fails = 0
+
+    def start(**env):
+        c = Client(exe, env=dict(os.environ, **env))
+        c.call("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ax", "version": "0"}})
+        c.send("notifications/initialized", {}, notify=True)
+        return c
+
+    def tool(c, name, args):
+        r = c.call("tools/call", {"name": name, "arguments": args})
+        result = r.get("result") or {}
+        return result.get("isError") is True, json.dumps(result)
+
+    safe = start(FSQL_MCP_CONFIG_WRITES="safe")
+    try:
+        err, text = tool(safe, "fractal_config_set", {"key": "auto_execute", "value": "on"})
+        fails += ok(err and "config write refused" in text, "config writes: safe mode refuses writing auto_execute", text)
+    finally:
+        safe.close()
+    admin = start(FSQL_MCP_CONFIG_WRITES="all")
+    try:
+        err, text = tool(admin, "fractal_config_set", {"key": "auto_execute", "value": "off"})
+        fails += ok(not err, "auto_execute can be set to off by the operator", text)
+        time.sleep(1.0)          # the reload reaches new sessions shortly after the call returns
+        c = start(FSQL_MCP_ALLOW_AUTO_EXECUTE="true")
+        try:
+            for agent in ("fractal_sql_agent", "fractal_agent_data_analyst"):
+                err, text = tool(c, agent, {"question": "how many rows", "table_names": ["pg_database"], "max_retries": 1,
+                                            "context": "{}", "auto_execute": True} if agent == "fractal_agent_data_analyst" else
+                                 {"question": "how many rows", "table_names": ["pg_database"], "max_retries": 1, "auto_execute": True})
+                fails += ok(err and "execution is disabled" in text, "auto_execute off: %s refuses to run generated SQL" % agent, text)
+        finally:
+            c.close()
+    finally:
+        tool(admin, "fractal_config_set", {"key": "auto_execute", "value": "on"})
+        admin.close()
+    return fails
+
+
 def run_db_asserts(exe, ok, _setfails):
     """DB-dependent asserts against a live FractalSQL install (both extensions)."""
     import struct
@@ -1985,6 +2029,10 @@ def _sweep_value(tool, name, schema):
     return "smoke"
 
 
+# Postgres's answer to a call whose arguments do not fit any signature: the adapter built the call wrongly.
+_UNRESOLVED = re.compile(r"function [\w.]*fractal\w*\([^)]*\) does not exist")
+
+
 def sweep_variants(cli, ok):
     """Per-tool optional-argument variants. The positive sweep sends the
     required-only call and the fully-filled call; this adds, for every tool,
@@ -2031,9 +2079,21 @@ def sweep_variants(cli, ok):
                 bad.append((name, "malformed response"))
                 continue
             sc = (resp.get("result") or {}).get("structuredContent") or {}
-            if (isinstance(sc, dict) and sc.get("error_class") == "server") or "internal server error" in json.dumps(resp.get("error", "")):
+            if (isinstance(sc, dict) and sc.get("error_class") == "server") or "internal server error" in json.dumps(resp.get("error", "")) \
+                    or _UNRESOLVED.search(json.dumps(resp)):
                 bad.append((name, "adapter bug -> " + json.dumps(args)[:120] + " " + json.dumps(resp)[:160]))
     fails += ok(not bad, "variants: %d one-optional-at-a-time calls all well-formed, none an adapter error" % n_calls, bad[:5])
+    # An optional argument left out must not move the ones after it: a value has to reach the parameter it names.
+    # The series shifts five times; with threshold left out, max_points=1 must still cap the boundaries at one.
+    series = ([0.0] * 16 + [10.0] * 16) * 3
+    r = cli.call("tools/call", {"name": "fractal_change_point_detect",
+                                "arguments": {"series": series, "window": 8, "max_points": 1}}, timeout_s=60)
+    sc = (r.get("result") or {}).get("structuredContent")
+    found = sc if isinstance(sc, list) else next((v for v in (sc or {}).values() if isinstance(v, list)), None)
+    fails += ok(found is not None and len(found) == 1,
+                "variants: max_points reaches max_points when threshold is left out", json.dumps(r)[:300])
+    r = cli.call("tools/call", {"name": "fractal_sql_agent", "arguments": {"question": "how many rows"}}, timeout_s=120)
+    fails += ok(not _UNRESOLVED.search(json.dumps(r)), "variants: fractal_sql_agent runs with only a question", json.dumps(r)[:300])
     # A very long identifier comes back inside the engine's error text, which
     # passes through sanitizeSecrets. That used to be two std::regex passes, which
     # throw regex_error(error_complexity) on MSVC for a long message (surfacing as
@@ -2088,6 +2148,8 @@ def sweep_all_tools(cli, ok):
             # A backend that died mid-call surfaces as a connection error in
             # this call's response (and in every later one). Name the call that
             # did it and stop, instead of reporting a wall of follow-on errors.
+            if _UNRESOLVED.search(json.dumps(resp)):
+                bad.append((name, "adapter bug -> " + json.dumps(args)[:120] + " " + json.dumps(resp)[:160]))
             if re.search(r"server closed the connection|terminated abnormally|recovery mode|crash of another server process",
                          json.dumps(resp)):
                 bad.append((name, "BACKEND DIED on args=" + json.dumps(args)[:200] + " -> " + json.dumps(resp)[:200]))

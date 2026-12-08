@@ -129,6 +129,7 @@ extern int no_such_variable
 #include <ctype.h>
 #include <errno.h>            /* errno/ERANGE -- the config int parser's overflow check */
 #include <stdlib.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <limits.h>           /* LONG_MAX -- ent_file_size_win32's bounds check */
 #if !defined(_WIN32) && !defined(_MSC_VER)
@@ -178,11 +179,113 @@ extern bool fsql_index_agent_topk(FunctionCallInfo fcinfo, const char *tbl, cons
 #include "nodes/nodes.h"       /* nodeTag, T_SelectStmt, ... */
 #include "parser/analyze.h"   /* parse_analyze_fixedparams, Query.hasModifyingCTE */
 #include "nodes/nodeFuncs.h"   /* expression_tree_walker, query_tree_walker */
+#include "utils/fmgroids.h"    /* F_PG_TRIGGER_DEPTH */
+#include "fsql_generated.h"
 #include "utils/lsyscache.h"   /* get_func_name */
 
 #ifdef FSQL_FAULT_INJECT
 #include "fsql_fault.h"        /* test builds only: SPI/core call fault injection */
+#endif
+
+/* The work limits the engine holds, in the order this port reports them: the
+   name each is recorded under in the audit chain and the wording the operator
+   log line uses. The numbers themselves come from the engine. */
+typedef struct FsqlWorkLimit
+{
+    const char  *name;      /* the record's limit name ("search_work")  */
+    const char  *label;     /* the log line's wording ("search work")    */
+    fsql_limit_t which;
+    uint64_t     value;     /* the limit in force                        */
+    uint64_t     deflt;     /* the default it would otherwise have       */
+    uint64_t     ceiling;   /* the highest value it may be raised to     */
+} FsqlWorkLimit;
+
+#define FSQL_WORK_LIMIT_COUNT 5
+
+static const FsqlWorkLimit kWorkLimits[FSQL_WORK_LIMIT_COUNT] = {
+    { .name = "search_work",         .label = "search work",         .which = FSQL_LIMIT_SEARCH_WORK },
+    { .name = "subset_work",         .label = "subset work",         .which = FSQL_LIMIT_SUBSET_WORK },
+    { .name = "periodogram_samples", .label = "periodogram samples", .which = FSQL_LIMIT_PERIODOGRAM_SAMPLES },
+    { .name = "fingerprint_work",    .label = "fingerprint work",    .which = FSQL_LIMIT_FINGERPRINT_WORK },
+    { .name = "geometry_work",       .label = "geometry work",       .which = FSQL_LIMIT_GEOMETRY_WORK },
+};
+
+/* Fills `out` with the limits in force, in the order they are reported, and
+   returns how many were read: a limit the engine does not know is left out
+   and the others still are. */
+static int
+fsql_work_limits_in_force(FsqlWorkLimit *out, size_t count)
+{
+    size_t i, n = 0;
+
+    for (i = 0; i < FSQL_WORK_LIMIT_COUNT && n < count; i++)
+    {
+        FsqlWorkLimit *w = &out[n];
+
+        *w = kWorkLimits[i];
+        if (fsql_limit_get(w->which, &w->value, &w->deflt, &w->ceiling) != FSQL_OK)
+        {
+            w->value = 0;
+            w->deflt = 0;
+            w->ceiling = 0;
+            continue;
+        }
+        n++;
+    }
+    return (int) n;
+}
+
+/* The work limits, if the host sets them. The engine holds them process-wide and reads them
+   without a lock, so they are set once, when this library is loaded, and every client of the
+   process shares the result. A value the engine refuses (not a number, or past the ceiling)
+   leaves the default in place; 0 restores the default. */
+#if defined(_WIN32)
+/* MSVC's init_seg pragma is ignored by the C compiler (warning C4157), so the
+   Windows build has no constructor to hang this on: it is applied from
+   _PG_init() instead -- the same once-per-load point the ELF constructor
+   gives on the other platforms. */
+static void fsql_apply_work_limits(void)
 #else
+__attribute__((constructor)) static void fsql_apply_work_limits(void)
+#endif
+{
+    static const struct { const char *env; fsql_limit_t which; } limits[] = {
+        { "FRACTALSQL_SEARCH_WORK_LIMIT", FSQL_LIMIT_SEARCH_WORK },
+        { "FRACTALSQL_SUBSET_WORK_LIMIT", FSQL_LIMIT_SUBSET_WORK },
+        { "FRACTALSQL_PERIODOGRAM_SAMPLES_LIMIT", FSQL_LIMIT_PERIODOGRAM_SAMPLES },
+        { "FRACTALSQL_FINGERPRINT_WORK_LIMIT", FSQL_LIMIT_FINGERPRINT_WORK },
+        { "FRACTALSQL_GEOMETRY_WORK_LIMIT", FSQL_LIMIT_GEOMETRY_WORK },
+    };
+    size_t i;
+    for (i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        const char *v = getenv(limits[i].env);
+        char *end = NULL;
+        unsigned long long n;
+        if (v == NULL || *v == '\0') continue;
+        n = strtoull(v, &end, 10);
+        if (end == v || *end != '\0' || fsql_limit_set(limits[i].which, (uint64_t)n) != FSQL_OK) {
+            fprintf(stderr, "fractalsql: %s is not a value the engine accepts; the default limit stands\n",
+                    limits[i].env);
+        }
+    }
+
+    /* What is in force, so the host's log records it: the extension runs inside the
+       database process, which keeps no ledger of its own. */
+    {
+        FsqlWorkLimit in_force[FSQL_WORK_LIMIT_COUNT];
+        int n = fsql_work_limits_in_force(in_force, FSQL_WORK_LIMIT_COUNT);
+        int k;
+
+        fprintf(stderr, "fractalsql: work limits in force:");
+        for (k = 0; k < n; k++) {
+            fprintf(stderr, "%s %s %llu", k ? "," : "", in_force[k].label,
+                    (unsigned long long)in_force[k].value);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+#ifndef FSQL_FAULT_INJECT
 #define FSQL_SRF_NO_MATERIALIZE(rsinfo) \
     ((rsinfo) == NULL || !((rsinfo)->allowedModes & SFRM_Materialize))
 #define FSQL_RESULT_NOT_COMPOSITE(fcinfo, tupdesc) \
@@ -199,8 +302,45 @@ typedef enum
     T2S_ALLOW_SELECT_INSERT_UPDATE = 1
 } T2SAllowedStmts;
 
+int fsql_generated_sql_depth = 0;
+
+void
+fsql_refuse_in_generated_sql(const char *fn)
+{
+    /* A trigger on the user's own table is the table owner's code, not the model's. */
+    if (fsql_generated_sql_depth > 0 && DatumGetInt32(OidFunctionCall0(F_PG_TRIGGER_DEPTH)) == 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("%s: not available to generated SQL", fn),
+                 errdetail("The statement was written by the model. Call the function yourself to use it.")));
+}
+
+static bool auto_execute_is(const char *mode);
+
+/* Under fractalsql.auto_execute = "strict" a model-written statement may not reach the model, also through the
+ * caller's own functions. Called where the model's contexts are readied, which every call to it goes through. */
+static void
+fsql_refuse_model_in_generated_sql(void)
+{
+    if (fsql_generated_sql_depth > 0 && auto_execute_is("strict") &&
+        DatumGetInt32(OidFunctionCall0(F_PG_TRIGGER_DEPTH)) == 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("fractalsql: the model is not available to generated SQL"),
+                 errdetail("fractalsql.auto_execute is \"strict\".")));
+}
+
+PG_FUNCTION_INFO_V1(_fractal_require_direct_call);
+
+Datum
+_fractal_require_direct_call(PG_FUNCTION_ARGS)
+{
+    fsql_refuse_in_generated_sql(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+    PG_RETURN_VOID();
+}
+
 /* Forward declarations for t2s pipeline helpers */
-static char *t2s_check_readonly(const char *sql);
+static char *t2s_check_analyzed(const char *sql, T2SAllowedStmts mode);
 static char *t2s_check_allowlist(const char *sql);
 static char *t2s_check_explain(const char *sql);
 static bool  t2s_run_review(const char *question, const char *candidate_sql, char **critique_out);
@@ -210,7 +350,7 @@ static T2SAllowedStmts t2s_allowed_stmts_mode(void);
 static char *fractal_text_to_sql_internal(const char *question, ArrayType *table_names, char *feedback);
 
 #define FSQL_EDITION "Community"
-#define FSQL_VERSION "2.0.23"
+#define FSQL_VERSION "2.0.24"
 
 /* B4-extended (H3) — supply-side DoS guards.
  *
@@ -235,10 +375,28 @@ static char *fractal_text_to_sql_internal(const char *question, ArrayType *table
  *   search:      iterations x population_size x diffusion_factor x dim (about
  *                30 ns a unit, so 2^31 is roughly a minute);
  *   subset:      items x k (about 3 us a unit, 2^24 is roughly a minute);
- *   periodogram: series length, an FFT (2^20 is a few seconds). */
+ *   periodogram: series length, an FFT (2^20 is a few seconds).
+ * These are the defaults. The bound in force is the engine's, which the host
+ * may raise from the environment; fsql_limit_in_force() reads it, so the check
+ * this extension makes before the work and the check the engine makes agree. */
 #define MAX_SEARCH_WORK         2147483648ULL
 #define MAX_SUBSET_WORK         16777216ULL
 #define MAX_PERIODOGRAM_SAMPLES 1048576
+
+/* The work limit in force for a bound. The engine holds the limit
+ * process-wide and the host may raise it from the environment, so the bound
+ * is read from the engine rather than kept here: the check this extension
+ * makes before the work and the check the engine makes then agree. The
+ * default stands if the engine cannot say which limit is in force. */
+static unsigned long long
+fsql_limit_in_force(fsql_limit_t which, unsigned long long dflt)
+{
+    uint64_t v = 0;
+    if (fsql_limit_get(which, &v, NULL, NULL) != FSQL_OK) {
+        return dflt;
+    }
+    return (unsigned long long)v;
+}
 
 /* Cap the number of tables fractal_schema_context() will introspect
  * when the caller passes an explicit table_names[] array. Each named
@@ -344,12 +502,14 @@ validate_sfs_params(int dim, int iterations, int pop_size, int diff_f)
                  errmsg("fractalsql: diffusion_factor %d out of range [1, %d]",
                         diff_f, MAX_DIFFUSION_FACTOR)));
     /* Each factor is in range, but the cost is their product. */
+    const unsigned long long search_work_limit =
+        fsql_limit_in_force(FSQL_LIMIT_SEARCH_WORK, MAX_SEARCH_WORK);
     if ((unsigned long long) iterations * (unsigned long long) pop_size *
-        (unsigned long long) diff_f * (unsigned long long) dim > MAX_SEARCH_WORK)
+        (unsigned long long) diff_f * (unsigned long long) dim > search_work_limit)
         ereport(ERROR,
                 (errcode(ERRCODE_DATA_EXCEPTION),
                  errmsg("fractalsql: search too large (iterations x population_size x "
-                        "diffusion_factor x dim exceeds %llu)", MAX_SEARCH_WORK)));
+                        "diffusion_factor x dim exceeds %llu)", search_work_limit)));
 }
 
 PG_MODULE_MAGIC;
@@ -439,11 +599,26 @@ static char *g_http_native_url     = NULL;
 static int   g_http_num_ctx        = 0;
 static int   g_ledger_max_rows = 10000000;   /* 0 = unbounded */
 
+/* Whether the work limits in force have already been recorded in the audit
+ * chain of the database this backend is connected to. Per backend, and per
+ * database: a backend that moves to another database records the
+ * configuration of that one too. */
+static Oid   g_work_limits_recorded_db = InvalidOid;
+
 /* text-to-sql GUCs. See fractal_text_to_sql() below for how each is
  * used; kept together here since they're a matched set. */
 static int   g_t2s_max_attempts     = 2;
 static char *g_t2s_allowed_stmts    = NULL;   /* "select" | "select_insert_update" */
 static bool  g_t2s_use_review       = false;
+static char *g_auto_execute         = NULL;   /* "off" | "on" | "strict" */
+/* the statement being checked was asked to run: "strict" then also refuses the calls that reach the model */
+static bool  g_t2s_will_execute     = false;
+
+static bool
+auto_execute_is(const char *mode)
+{
+    return g_auto_execute != NULL && strcmp(g_auto_execute, mode) == 0;
+}
 
 /* agent_partial_reasoning_fail (per-connection, default off). When on, an
  * agent's failure AT THE REASONING STEP no longer raises: fractal_search_agent
@@ -643,9 +818,33 @@ check_t2s_allowed_statements(char **newval, void **extra, GucSource source)
     return false;
 }
 
+static bool
+check_auto_execute(char **newval, void **extra, GucSource source)
+{
+    const char *v = *newval;
+
+    (void) extra;
+    (void) source;
+
+    if (v == NULL || strcmp(v, "off") == 0 || strcmp(v, "on") == 0 ||
+        strcmp(v, "strict") == 0)
+        return true;
+
+    GUC_check_errdetail("Allowed values are \"off\", \"on\" and \"strict\".");
+    return false;
+}
+
 void
 _PG_init(void)
 {
+#ifdef _WIN32
+    /* The work limits the host sets in the process environment, applied when
+       the module is loaded. On the other platforms the ELF constructor does
+       this at load time; on Windows there is no constructor (see
+       fsql_apply_work_limits), so it happens here -- before any SQL function
+       in this module can run. */
+    fsql_apply_work_limits();
+#endif
 #ifdef FSQL_FAULT_INJECT
     fi_define_guc();
 #endif
@@ -849,6 +1048,19 @@ _PG_init(void)
         "select",
         PGC_SIGHUP,
         0, check_t2s_allowed_statements, NULL, NULL);
+
+    DefineCustomStringVariable(
+        "fractalsql.auto_execute",
+        "Whether the agents may run the SQL the model wrote: off, on or strict.",
+        "'on' (default): fractal_sql_agent runs a validated statement when its "
+        "caller asks for it. 'off': a request to run one is refused before the "
+        "model is called. 'strict': as 'on', and a statement to be run may not "
+        "call the model itself (fractal_reason, fractal_embed and the functions "
+        "built on them). A caller that does not ask for execution is unaffected.",
+        &g_auto_execute,
+        "on",
+        PGC_SIGHUP,
+        0, check_auto_execute, NULL, NULL);
 
     DefineCustomBoolVariable(
         "fractalsql.text_to_sql_use_review",
@@ -2283,6 +2495,7 @@ apply_think_env(void)
 static void
 ensure_reason_ctx(void)
 {
+    fsql_refuse_model_in_generated_sql();
     if (g_reason_loaded) return;
     if (!g_reasoning_plugin || !*g_reasoning_plugin) return;
 
@@ -2322,6 +2535,7 @@ ensure_reason_ctx(void)
 static void
 ensure_review_ctx(void)
 {
+    fsql_refuse_model_in_generated_sql();
     if (g_review_loaded) return;
     if (!g_reasoning_plugin || !*g_reasoning_plugin) return;
 
@@ -2356,6 +2570,7 @@ ensure_review_ctx(void)
 static void
 ensure_text_to_sql_ctx(void)
 {
+    fsql_refuse_model_in_generated_sql();
     if (g_t2s_loaded) return;
     if (!g_reasoning_plugin || !*g_reasoning_plugin) return;
 
@@ -2405,6 +2620,7 @@ ensure_text_to_sql_ctx(void)
 static void
 ensure_embed_ctx(void)
 {
+    fsql_refuse_model_in_generated_sql();
     if (g_embed_loaded) return;
     if (!g_reasoning_plugin || !*g_reasoning_plugin) return;
     if (!g_http_embed_url || !*g_http_embed_url)
@@ -3347,6 +3563,7 @@ PG_FUNCTION_INFO_V1(fractal_sql_agent);
 Datum
 fractal_sql_agent(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_sql_agent");
     /* The function is not STRICT (table_names/max_retries/auto_execute have
      * defaults), so a NULL question reaches here: PG_GETARG_TEXT_PP(0) on it
      * dereferences a NULL datum and takes the backend down. */
@@ -3367,6 +3584,12 @@ fractal_sql_agent(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("fractal_sql_agent: max_retries must be >= 1 (got %d)", max_retries)));
     bool       auto_execute = PG_ARGISNULL(3) ? false : PG_GETARG_BOOL(3);
+    if (auto_execute && auto_execute_is("off"))
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("fractal_sql_agent: execution is disabled"),
+                 errdetail("fractalsql.auto_execute is \"off\"."),
+                 errhint("Call with auto_execute => false to get the validated SQL without running it.")));
 
     char *final_sql = NULL;
     char *feedback  = NULL;   /* last validation failure, fed back to the generator */
@@ -3387,7 +3610,9 @@ fractal_sql_agent(PG_FUNCTION_ARGS)
          * so allowlist must run first. Feed the rejection reason back as
          * `feedback` so the next GENERATE attempt is prompted to correct
          * it, matching fractal_text_to_sql. */
+        g_t2s_will_execute = auto_execute;
         char *allow_err = t2s_check_allowlist(final_sql);
+        g_t2s_will_execute = false;
         if (allow_err != NULL) { feedback = allow_err; continue; }
         char *explain_err = t2s_check_explain(final_sql);
         if (explain_err != NULL) { feedback = explain_err; continue; }
@@ -3433,6 +3658,7 @@ fractal_sql_agent(PG_FUNCTION_ARGS)
          * belongs to the outer SPI level and survives the inner rollback. */
         MemoryContext oldcontext = CurrentMemoryContext;
         ResourceOwner oldowner   = CurrentResourceOwner;
+        int           depth      = fsql_generated_sql_depth;
 
         /* LCOV_EXCL_BR_START -- SPI_connect() only fails on memory exhaustion; not reachable from SQL */
         if (SPI_connect() != SPI_OK_CONNECT)
@@ -3445,6 +3671,7 @@ fractal_sql_agent(PG_FUNCTION_ARGS)
 
         PG_TRY();
         {
+            fsql_generated_sql_depth = depth + 1;
             int rc = SPI_execute(final_sql, false, 0);
             if (rc == SPI_OK_SELECT && SPI_processed > 0) {
                 char buf[512];
@@ -3503,6 +3730,7 @@ fractal_sql_agent(PG_FUNCTION_ARGS)
             FreeErrorData(edata);
         }
         PG_END_TRY();
+        fsql_generated_sql_depth = depth;
 
         SPI_finish();
     }
@@ -3927,10 +4155,12 @@ fractal_agent_detect_loop(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
                         errmsg("fractalsql: state_log must contain at least 2 states")));
     /* Every state is fingerprinted: the whole log costs total x n_bits draws. */
-    if ((size_t) total > (size_t) FSQL_FINGERPRINT_MAX_WORK / (size_t) n_bits)
+    const unsigned long long fingerprint_work_limit =
+        fsql_limit_in_force(FSQL_LIMIT_FINGERPRINT_WORK, FSQL_FINGERPRINT_MAX_WORK);
+    if ((size_t) total > (size_t) fingerprint_work_limit / (size_t) n_bits)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
-                        errmsg("fractalsql: state_log length x n_bits must not exceed %d",
-                               FSQL_FINGERPRINT_MAX_WORK)));
+                        errmsg("fractalsql: state_log length x n_bits must not exceed %llu",
+                               fingerprint_work_limit)));
 
     /* Secondary signal: DFA over each state's L2 norm across the trajectory. */
     double *norms = palloc((Size) n_states * sizeof(double));
@@ -4445,6 +4675,8 @@ static const char *const t2s_denied_func_prefixes[] = {
     "fractal_feedback_report", "fractal_isolate_background",
     "fractal_agent_feedback_audit", "fractal_agent_recommend_diverse",
     "fractal_config_set", "fractal_sql_agent", "fractal_agent_data_analyst",
+    "fractal_index_create", "fractal_index_rebuild", "fractal_index_drop",
+    "fractal_index_refresh", "fractal_index_ensure",
     "set_config", "nextval", "setval", "pg_terminate_backend",
     "pg_cancel_backend", "pg_reload_conf", "pg_read_", "pg_ls_",
     "pg_stat_file", "lo_import", "lo_export", "lo_create", "lo_unlink",
@@ -4462,8 +4694,33 @@ t2s_func_denied(const char *name)
     return false;
 }
 
+/* The functions that reach the model, refused by name in a statement that is to
+ * run under fractalsql.auto_execute = "strict". Others that reach it indirectly
+ * are refused when they do (fsql_refuse_model_in_generated_sql). */
 static bool
-t2s_denied_func_walker(Node *node, char **found)
+t2s_func_calls_model(const char *name)
+{
+    static const char *const names[] = {
+        "fractal_reason", "fractal_embed", "fractal_text_to_sql",
+        "fractal_search_agent", "fractal_rag_agent",
+        "_fractalsql_agents_reason", "_fractalsql_agents_reason_ex", NULL
+    };
+    int i;
+    for (i = 0; names[i] != NULL; i++)
+        if (strcmp(name, names[i]) == 0)
+            return true;
+    return false;
+}
+
+typedef struct
+{
+    char *model_func;    /* first model-calling function, in "strict" only */
+    char *denied_func;   /* first refused function name, or NULL */
+    bool  deletes;       /* a DELETE or MERGE anywhere in the statement */
+} T2SFindings;
+
+static bool
+t2s_walker(Node *node, T2SFindings *found)
 {
     if (node == NULL)
         return false;
@@ -4472,32 +4729,45 @@ t2s_denied_func_walker(Node *node, char **found)
         char *fname = get_func_name(((FuncExpr *) node)->funcid);
         if (fname != NULL && t2s_func_denied(fname))
         {
-            *found = fname;
+            found->denied_func = fname;
             return true;
         }
+        if (fname != NULL && found->model_func == NULL && g_t2s_will_execute &&
+            auto_execute_is("strict") && t2s_func_calls_model(fname))
+            found->model_func = fname;
     }
     else if (IsA(node, Query))
-        return query_tree_walker((Query *) node, t2s_denied_func_walker,
-                                 (void *) found, 0);
-    return expression_tree_walker(node, t2s_denied_func_walker, (void *) found);
+    {
+        Query *q = (Query *) node;
+        if (q->commandType == CMD_DELETE
+#if PG_VERSION_NUM >= 150000
+            || q->commandType == CMD_MERGE
+#endif
+            )
+            found->deletes = true;
+        return query_tree_walker(q, t2s_walker, (void *) found, 0);
+    }
+    return expression_tree_walker(node, t2s_walker, (void *) found);
 }
 
-/* Reject a candidate that embeds a data-modifying CTE, e.g.
- *   WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d
- * Such a statement's top-level node is a SelectStmt, so it passes the
- * statement-type check, yet it writes when executed. The authoritative
- * signal is Query.hasModifyingCTE, set during parse analysis --
- * inspecting the raw parse tree does NOT work here (PG's
- * raw_expression_tree_walker does not descend into CTE query bodies).
+/* Parse-analyze a candidate of an allowed statement type and reject what the
+ * type check cannot see:
+ *   - SELECT ... INTO, which creates a table
+ *   - a call to a function that modifies state or reaches outside the database
+ *   - in "select" mode, a data-modifying CTE:
+ *       WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d
+ *   - in "select_insert_update" mode, a DELETE or MERGE inside a CTE
+ * The authoritative signal for a modifying CTE is Query.hasModifyingCTE, set
+ * during parse analysis -- the raw parse tree walker does not descend into CTE
+ * query bodies.
  *
- * Runs in its own internal subtransaction: parse analysis resolves
- * catalog objects and can ereport (e.g. unknown column) -- caught and
- * returned as retry feedback, same shape as the EXPLAIN check. Only
- * called for select mode (select_insert_update already permits writes).
- * Returns NULL if read-only, else a palloc'd rejection reason (in the
+ * Runs in its own internal subtransaction: parse analysis resolves catalog
+ * objects and can ereport (e.g. unknown column) -- caught and returned as retry
+ * feedback, same shape as the EXPLAIN check.
+ * Returns NULL if the statement passes, else a palloc'd rejection reason (in the
  * caller's context, surviving the subtransaction). */
 static char *
-t2s_check_readonly(const char *sql)
+t2s_check_analyzed(const char *sql, T2SAllowedStmts mode)
 {
     MemoryContext oldcontext = CurrentMemoryContext;
     ResourceOwner oldowner   = CurrentResourceOwner;
@@ -4505,7 +4775,11 @@ t2s_check_readonly(const char *sql)
     bool          analyzed   = false;
     bool          modifying  = false;
     bool          into_utility = false;
+    bool          deletes    = false;
     char         *denied_func = NULL;
+    char         *model_func  = NULL;
+    const char   *mode_name  =
+        mode == T2S_ALLOW_SELECT ? "select" : "select_insert_update";
 
     BeginInternalSubTransaction(NULL);
     MemoryContextSwitchTo(oldcontext);
@@ -4532,9 +4806,13 @@ t2s_check_readonly(const char *sql)
              ((SelectStmt *) rs->stmt)->intoClause != NULL);
         if (!into_utility)
         {
-            char *f = NULL;
-            if (t2s_denied_func_walker((Node *) q, &f) && f != NULL)
-                denied_func = MemoryContextStrdup(oldcontext, f);
+            T2SFindings f = { NULL, NULL, false };
+            (void) t2s_walker((Node *) q, &f);
+            if (f.denied_func != NULL)
+                denied_func = MemoryContextStrdup(oldcontext, f.denied_func);
+            if (f.model_func != NULL)
+                model_func = MemoryContextStrdup(oldcontext, f.model_func);
+            deletes = f.deletes;
         }
         analyzed  = true;
 
@@ -4562,23 +4840,33 @@ t2s_check_readonly(const char *sql)
     if (!analyzed)
         return result;
     if (into_utility)
-        return pstrdup(
+        return psprintf(
             "SELECT ... INTO (or any utility statement hidden behind a "
             "SELECT) creates a table when executed, which "
-            "fractalsql.text_to_sql_allowed_statements = \"select\" does "
-            "not permit");
+            "fractalsql.text_to_sql_allowed_statements = \"%s\" does "
+            "not permit", mode_name);
     if (denied_func != NULL)
         return psprintf(
             "statement calls %s(), a function that modifies state or "
             "reaches outside the database, which "
-            "fractalsql.text_to_sql_allowed_statements = \"select\" does "
-            "not permit", denied_func);
-    if (modifying)
+            "fractalsql.text_to_sql_allowed_statements = \"%s\" does "
+            "not permit", denied_func, mode_name);
+    if (model_func != NULL)
+        return psprintf(
+            "statement calls %s(), which calls the model; "
+            "fractalsql.auto_execute = \"strict\" does not permit that in a "
+            "statement to be run", model_func);
+    if (mode == T2S_ALLOW_SELECT && modifying)
         return pstrdup(
             "statement embeds a data-modifying CTE (e.g. WITH ... AS "
             "(DELETE/UPDATE/INSERT ... RETURNING) ...), which "
             "fractalsql.text_to_sql_allowed_statements = \"select\" does "
             "not permit -- it would modify data when executed");
+    if (deletes)
+        return psprintf(
+            "statement deletes rows (DELETE or MERGE inside it), which "
+            "fractalsql.text_to_sql_allowed_statements = \"%s\" does "
+            "not permit", mode_name);
     return NULL;
 }
 
@@ -4672,18 +4960,11 @@ t2s_check_allowlist(const char *sql)
                 g_t2s_allowed_stmts ? g_t2s_allowed_stmts : "select");
         }
 
-        /* Top-level type is allowed, but in select mode a data-modifying
-         * CTE (WITH d AS (DELETE/UPDATE/INSERT ... RETURNING) SELECT ...)
-         * has a top-level SelectStmt and would slip past the type check
-         * while still writing when executed. t2s_check_readonly catches
-         * that via parse analysis. (select_insert_update mode already
-         * permits writes, so modifying CTEs are allowed there -- the
-         * execution role's grants remain the table-level gate.) */
-        if (mode == T2S_ALLOW_SELECT)
+        /* The top-level type is allowed; look inside it. */
         {
-            char *ro = t2s_check_readonly(sql);
-            if (ro != NULL)
-                return ro;
+            char *why = t2s_check_analyzed(sql, mode);
+            if (why != NULL)
+                return why;
         }
     }
 
@@ -4722,6 +5003,7 @@ t2s_check_explain(const char *sql)
     ResourceOwner oldowner   = CurrentResourceOwner;
     char         *err_msg    = NULL;
     char         *explain_sql = psprintf("EXPLAIN %s", sql);
+    int           depth       = fsql_generated_sql_depth;
 
     /* LCOV_EXCL_BR_START -- SPI_connect() only fails on memory exhaustion; not reachable from SQL */
     if (SPI_connect() != SPI_OK_CONNECT)
@@ -4735,6 +5017,7 @@ t2s_check_explain(const char *sql)
 
     PG_TRY();
     {
+        fsql_generated_sql_depth = depth + 1;
         int rc = SPI_execute(explain_sql, false, 0);
         if (rc != SPI_OK_UTILITY)
             ereport(ERROR,
@@ -4761,6 +5044,7 @@ t2s_check_explain(const char *sql)
         FreeErrorData(edata);
     }
     PG_END_TRY();
+    fsql_generated_sql_depth = depth;
 
     SPI_finish();
     return err_msg;
@@ -5073,6 +5357,7 @@ PG_FUNCTION_INFO_V1(fractal_diversify_enable);
 Datum
 fractal_diversify_enable(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_diversify_enable");
     ensure_search_ctx();
     int rc = fsql_diversify_enable(g_ctx);
     if (rc != FSQL_OK)
@@ -5088,6 +5373,7 @@ PG_FUNCTION_INFO_V1(fractal_diversify_disable);
 Datum
 fractal_diversify_disable(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_diversify_disable");
     ensure_search_ctx();
     int rc = fsql_diversify_disable(g_ctx);
     if (rc != FSQL_OK)
@@ -5103,6 +5389,7 @@ PG_FUNCTION_INFO_V1(fractal_diversify_set_params);
 Datum
 fractal_diversify_set_params(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_diversify_set_params");
     ensure_search_ctx();
 
     fsql_diversify_params_t p;
@@ -5221,6 +5508,7 @@ PG_FUNCTION_INFO_V1(fractal_feedback_report);
 Datum
 fractal_feedback_report(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_feedback_report");
     /* Not STRICT (dwell_ms is nullable), so a NULL result_handle or kind reaches here:
      * PG_GETARG_TEXT_PP on a NULL datum dereferences NULL and takes the backend down. */
     if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
@@ -5255,6 +5543,7 @@ PG_FUNCTION_INFO_V1(fractal_isolate_background);
 Datum
 fractal_isolate_background(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_isolate_background");
     int64 result_handle = PG_GETARG_INT64(0);
     if (result_handle < 0)
         ereport(ERROR,
@@ -5415,10 +5704,12 @@ fractal_change_point_detect(PG_FUNCTION_ARGS)
 static Datum
 periodogram_srf(FunctionCallInfo fcinfo, const double *series, int n, int32 max_peaks)
 {
-    if (n > MAX_PERIODOGRAM_SAMPLES)
+    const unsigned long long periodogram_limit =
+        fsql_limit_in_force(FSQL_LIMIT_PERIODOGRAM_SAMPLES, MAX_PERIODOGRAM_SAMPLES);
+    if ((unsigned long long) n > periodogram_limit)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
-                        errmsg("fractalsql: series longer than %d samples",
-                               MAX_PERIODOGRAM_SAMPLES)));
+                        errmsg("fractalsql: series longer than %llu samples",
+                               periodogram_limit)));
     /* At most n/2 peaks exist; do not size the buffers by a larger request. */
     if (n >= 4 && max_peaks > n / 2)
         max_peaks = n / 2;
@@ -5535,10 +5826,12 @@ fractal_state_fingerprint(PG_FUNCTION_ARGS)
                         errmsg("fractalsql: n_bits must be between 1 and %d",
                                FSQL_FINGERPRINT_MAX_BITS)));
 
-    if (dim > 0 && (size_t) n_bits > (size_t) FSQL_FINGERPRINT_MAX_WORK / (size_t) dim)
+    const unsigned long long fingerprint_limit =
+        fsql_limit_in_force(FSQL_LIMIT_FINGERPRINT_WORK, FSQL_FINGERPRINT_MAX_WORK);
+    if (dim > 0 && (size_t) n_bits > (size_t) fingerprint_limit / (size_t) dim)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
-                        errmsg("fractalsql: n_bits x vector length must not exceed %d",
-                               FSQL_FINGERPRINT_MAX_WORK)));
+                        errmsg("fractalsql: n_bits x vector length must not exceed %llu",
+                               fingerprint_limit)));
 
     size_t  n_bytes = ((size_t) n_bits + 7) / 8;
     bytea  *out = (bytea *) palloc(n_bytes + VARHDRSZ);
@@ -6236,10 +6529,12 @@ fractal_optimize_subset(PG_FUNCTION_ARGS)
     if (k <= 0 || k > n_items)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
                         errmsg("fractalsql: k must satisfy 1 <= k <= n_items (%d)", n_items)));
-    if ((unsigned long long) n_items * (unsigned long long) k > MAX_SUBSET_WORK)
+    const unsigned long long subset_limit =
+        fsql_limit_in_force(FSQL_LIMIT_SUBSET_WORK, MAX_SUBSET_WORK);
+    if ((unsigned long long) n_items * (unsigned long long) k > subset_limit)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
                         errmsg("fractalsql: item count x k must not exceed %llu",
-                               MAX_SUBSET_WORK)));
+                               subset_limit)));
 
     double *weights = palloc((Size) n_items * sizeof(double));
     double  score;
@@ -6426,6 +6721,7 @@ PG_FUNCTION_INFO_V1(fractal_store_morphology);
 Datum
 fractal_store_morphology(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_store_morphology");
     int64      doc_id   = PG_GETARG_INT64(0);
     ArrayType *feat_arr = PG_GETARG_ARRAYTYPE_P(1);
     text      *source   = PG_GETARG_TEXT_PP(2);   /* provenance label */
@@ -7292,6 +7588,8 @@ static const FsqlCfgKey fsql_cfg_keys[] = {
       false, true, &g_t2s_allowed_stmts, NULL, NULL },
     { "text_to_sql_use_review", "fractalsql.text_to_sql_use_review", CFG_BOOL, 0, 0, NULL,
       false, true, NULL, NULL, &g_t2s_use_review },
+    { "auto_execute", "fractalsql.auto_execute", CFG_ENUM, 0, 0, "off|on|strict",
+      false, true, &g_auto_execute, NULL, NULL },
     { "agent_partial_reasoning_fail", "fractalsql.agent_partial_reasoning_fail", CFG_BOOL, 0, 0, NULL,
       false, false, NULL, NULL, &g_agent_partial_reasoning_fail },
     { "agent_use_index", "fractalsql.agent_use_index", CFG_ENUM, 0, 0, "off|on|auto",
@@ -7486,6 +7784,7 @@ PG_FUNCTION_INFO_V1(fractal_config_set);
 Datum
 fractal_config_set(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_config_set");
     char            *name;
     char            *value;
     const FsqlCfgKey *k;
@@ -7684,6 +7983,7 @@ PG_FUNCTION_INFO_V1(fractal_lock_destructive);
 Datum
 fractal_lock_destructive(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_lock_destructive");
     g_destructive_locked = true;
     PG_RETURN_TEXT_P(cstring_to_text("locked"));
 }
@@ -7692,6 +7992,7 @@ PG_FUNCTION_INFO_V1(fractal_ledger_flush);
 Datum
 fractal_ledger_flush(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_ledger_flush");
     refuse_if_destructive_locked("fractal_ledger_flush");
     ensure_search_ctx();
     if (!ensure_enterprise_lib())
@@ -7932,6 +8233,7 @@ ledger_verify_latest(void)
 Datum
 fractal_ledger_load(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_ledger_load");
     refuse_if_destructive_locked("fractal_ledger_load");
     ensure_search_ctx();
     if (!ensure_enterprise_lib())
@@ -7952,6 +8254,7 @@ PG_FUNCTION_INFO_V1(fractal_ledger_compact);
 Datum
 fractal_ledger_compact(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_ledger_compact");
     refuse_if_destructive_locked("fractal_ledger_compact");
     require_destructive_allowed("fractal_ledger_compact");
     ensure_search_ctx();
@@ -7983,6 +8286,7 @@ PG_FUNCTION_INFO_V1(fractal_ledger_reset_soft);
 Datum
 fractal_ledger_reset_soft(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_ledger_reset_soft");
     refuse_if_destructive_locked("fractal_ledger_reset_soft");
     require_destructive_allowed("fractal_ledger_reset_soft");
     ensure_search_ctx();
@@ -8002,6 +8306,7 @@ PG_FUNCTION_INFO_V1(fractal_ledger_reset_hard);
 Datum
 fractal_ledger_reset_hard(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_ledger_reset_hard");
     refuse_if_destructive_locked("fractal_ledger_reset_hard");
     require_destructive_allowed("fractal_ledger_reset_hard");
     ensure_search_ctx();
@@ -8302,10 +8607,170 @@ payload_len_nonempty_object(const char *s)
     return s != NULL && strlen(s) > 2;
 }
 
+/* The actor attribution block: the database role and the session user
+ * (server-authenticated) and the MCP client key when the server set
+ * fractalsql.actor (client-asserted label). */
+static void
+build_actor_block(StringInfo actor)
+{
+    initStringInfo(actor);
+    appendStringInfoString(actor, "{\"role\":");
+    escape_json(actor, GetUserNameFromId(GetUserId(), false));
+    appendStringInfoString(actor, ",\"session_user\":");
+    escape_json(actor, GetUserNameFromId(GetSessionUserId(), false));
+    {
+        const char *client = GetConfigOption("fractalsql.actor", true, false);
+        if (client != NULL && client[0] != '\0') {
+            appendStringInfoString(actor, ",\"client\":");
+            escape_json(actor, client);
+        }
+    }
+    appendStringInfo(actor, ",\"pid\":%d}", MyProcPid);
+}
+
+/* The chain document for one audit entry: {"type": <type>, "entry": <payload>}
+ * with the actor attribution inside the "entry" value (the chain document's
+ * {"type","entry"} shape is consumed by the enterprise core and stays as it
+ * was) -- an object payload gets the actor block as its last member, a scalar
+ * or an array payload is wrapped so the actor has somewhere to live. */
+static void
+build_audit_document(StringInfo js, const char *type_str,
+                     const char *payload_str, bool payload_is_object)
+{
+    StringInfoData actor;
+
+    build_actor_block(&actor);
+    appendStringInfoString(js, "{\"type\":");
+    escape_json(js, type_str);
+    appendStringInfoString(js, ",\"entry\":");
+    if (payload_is_object && payload_len_nonempty_object(payload_str)) {
+        /* object: splice the actor in before the closing brace */
+        appendBinaryStringInfo(js, payload_str, (int) strlen(payload_str) - 1);
+        appendStringInfoString(js, ",\"_actor\":");
+        appendStringInfoString(js, actor.data);
+        appendStringInfoChar(js, '}');
+    } else if (payload_is_object) {
+        appendStringInfoString(js, "{\"_actor\":");
+        appendStringInfoString(js, actor.data);
+        appendStringInfoChar(js, '}');
+    } else {
+        /* scalar / array payload: wrap so the actor has somewhere to live */
+        appendStringInfoString(js, "{\"value\":");
+        appendStringInfoString(js, payload_str);
+        appendStringInfoString(js, ",\"_actor\":");
+        appendStringInfoString(js, actor.data);
+        appendStringInfoChar(js, '}');
+    }
+    appendStringInfoChar(js, '}');
+    pfree(actor.data);
+}
+
+/* The work limits in force, recorded in the audit chain: one entry per limit
+ * whose value in force differs from its default, naming the limit, the value,
+ * the default and the ceiling. The numbers are read from the engine, so the
+ * record states the bounds that actually applied.
+ *
+ * Written the first time the database's chain is written to, and the
+ * configuration of a database is recorded once. The check and the write share
+ * the chain's own advisory lock, so two backends reaching the ledger at the
+ * same moment cannot both record it: the second one finds what the first one
+ * wrote and leaves it alone.
+ *
+ * The record carries the limit names and the numbers only, so it is stored as
+ * it is: redaction is for the text an agent produced, and redacting it would
+ * hide the names that make the record readable. */
+static void
+ledger_record_work_limits(void)
+{
+    FsqlWorkLimit limits[FSQL_WORK_LIMIT_COUNT];
+    int  n = fsql_work_limits_in_force(limits, FSQL_WORK_LIMIT_COUNT);
+    int  i;
+    bool differs = false;
+    bool recorded = false;
+
+    if (g_work_limits_recorded_db == MyDatabaseId)
+        return;
+
+    for (i = 0; i < n; i++)
+        if (limits[i].value != limits[i].deflt)
+            differs = true;
+    if (!differs)
+    {
+        /* The defaults stand: there is nothing to record. */
+        g_work_limits_recorded_db = MyDatabaseId;
+        return;
+    }
+
+    /* LCOV_EXCL_BR_START -- SPI_connect() only fails on memory exhaustion; not reachable from SQL */
+    if (SPI_connect() != SPI_OK_CONNECT)
+        return;
+    /* LCOV_EXCL_BR_STOP */
+
+    /* The chain's own advisory lock, taken before the table is touched (see
+     * ledger_write_entry for why the order matters): it serializes the
+     * writers of this kind, so the check below and the writes that follow it
+     * are one step. Released at the end of the transaction. */
+    {
+        Oid   lk_argtypes[2] = { INT4OID, INT4OID };
+        Datum lk_values[2]    = { Int32GetDatum(0x46534C31), Int32GetDatum(2) };
+        char  lk_nulls[2]     = { ' ', ' ' };
+        if (SPI_execute_with_args("SELECT pg_advisory_xact_lock($1, $2)",
+                                  2, lk_argtypes, lk_values, lk_nulls, false, 1) != SPI_OK_SELECT)
+        {
+            SPI_finish();
+            return;
+        }
+    }
+
+    if (ledger_ensure_table())
+    {
+        /* A fresh snapshot (read_only=false), so the answer reflects what the
+         * backend that held the lock before us committed. */
+        if (SPI_execute("SELECT 1 FROM fractalsql_ledger WHERE kind = 2 "
+                         "AND convert_from(blob, 'UTF8') LIKE '%\"type\":\"work_limit\"%' "
+                         "LIMIT 1", false, 1) == SPI_OK_SELECT && SPI_processed > 0)
+            recorded = true;
+    }
+    SPI_finish();
+
+    if (!recorded)
+    {
+        bool wrote = true;
+
+        for (i = 0; i < n; i++)
+        {
+            char          payload[192];
+            StringInfoData js;
+
+            if (limits[i].value == limits[i].deflt)
+                continue;
+            snprintf(payload, sizeof payload,
+                     "{\"limit\":\"%s\",\"value\":%llu,\"default\":%llu,\"ceiling\":%llu}",
+                     limits[i].name,
+                     (unsigned long long) limits[i].value,
+                     (unsigned long long) limits[i].deflt,
+                     (unsigned long long) limits[i].ceiling);
+            initStringInfo(&js);
+            build_audit_document(&js, "work_limit", payload, true);
+            if (ledger_write_entry(NULL, 2, js.data, js.len) != FSQL_OK)
+            {
+                ereport(WARNING,
+                        (errmsg("fractalsql: the work limits in force could not be "
+                                "recorded in the audit chain")));
+                wrote = false;
+            }
+        }
+        if (!wrote)
+            return;     /* the next entry tries again */
+    }
+    g_work_limits_recorded_db = MyDatabaseId;
+}
+
 PG_FUNCTION_INFO_V1(fractal_audit_log);
 Datum
 fractal_audit_log(PG_FUNCTION_ARGS)
 {
+    fsql_refuse_in_generated_sql("fractal_audit_log");
     refuse_if_destructive_locked("fractal_audit_log");
     /* Not STRICT: a NULL entry_type/payload would reach PG_GETARG_*() below
      * and dereference a NULL datum. Checked before the tier check so a
@@ -8336,46 +8801,14 @@ fractal_audit_log(PG_FUNCTION_ARGS)
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("fractalsql: fractal_audit_log: payload may not contain the reserved key \"_actor\"")));
 
-    StringInfoData actor;
-    initStringInfo(&actor);
-    appendStringInfoString(&actor, "{\"role\":");
-    escape_json(&actor, GetUserNameFromId(GetUserId(), false));
-    appendStringInfoString(&actor, ",\"session_user\":");
-    escape_json(&actor, GetUserNameFromId(GetSessionUserId(), false));
-    {
-        const char *client = GetConfigOption("fractalsql.actor", true, false);
-        if (client != NULL && client[0] != '\0') {
-            appendStringInfoString(&actor, ",\"client\":");
-            escape_json(&actor, client);
-        }
-    }
-    appendStringInfo(&actor, ",\"pid\":%d}", MyProcPid);
-
     StringInfoData js;
     initStringInfo(&js);
-    appendStringInfoString(&js, "{\"type\":");
-    escape_json(&js, type_str);
-    appendStringInfoString(&js, ",\"entry\":");
-    if (JB_ROOT_IS_OBJECT(payload) && payload_len_nonempty_object(payload_str)) {
-        /* object: splice the actor in before the closing brace */
-        appendBinaryStringInfo(&js, payload_str, (int) strlen(payload_str) - 1);
-        appendStringInfoString(&js, ",\"_actor\":");
-        appendStringInfoString(&js, actor.data);
-        appendStringInfoChar(&js, '}');
-    } else if (JB_ROOT_IS_OBJECT(payload)) {
-        appendStringInfoString(&js, "{\"_actor\":");
-        appendStringInfoString(&js, actor.data);
-        appendStringInfoChar(&js, '}');
-    } else {
-        /* scalar / array payload: wrap so the actor has somewhere to live */
-        appendStringInfoString(&js, "{\"value\":");
-        appendStringInfoString(&js, payload_str);
-        appendStringInfoString(&js, ",\"_actor\":");
-        appendStringInfoString(&js, actor.data);
-        appendStringInfoChar(&js, '}');
-    }
-    appendStringInfoChar(&js, '}');
-    pfree(actor.data);
+    build_audit_document(&js, type_str, payload_str, JB_ROOT_IS_OBJECT(payload));
+
+    /* The configuration this database was opened with is recorded with the
+     * first entry: the work limits in force, so that a change of a bound is
+     * attributable from the chain alone. */
+    ledger_record_work_limits();
 
     int rc = ledger_write_entry(NULL, 2, js.data, js.len);
     if (rc != FSQL_OK)

@@ -61,7 +61,11 @@ namespace fsqlmcp
         std::optional<std::string> handleLine( std::string_view line, const std::string& clientKey,
                                                const CallOptions& opts );
 
-        void cancel( const std::string& requestId );      // notifications/cancelled side effect
+        // notifications/cancelled side effect. The client key is part of the
+        // lookup: request ids are the client's own, so two clients may well
+        // use the same one, and a cancel must reach only the call the
+        // cancelling client made.
+        void cancel( const std::string& clientKey, const std::string& requestId );
         void beginShutdown();
         bool isShuttingDown() const { return shuttingDown_; }
         std::size_t activeRequestCount();
@@ -87,8 +91,10 @@ namespace fsqlmcp
         std::unique_ptr<ConcurrencyManager> ownedConc_;
         ConcurrencyManager* conc_;
         std::mutex inflightMu_;
-        // In-flight and cancelled calls, keyed by request id. Each entry also
-        // carries a unique token because clients may reuse request ids.
+        // In-flight and cancelled calls, keyed by the flight key (the client
+        // key and the request id together): the request id alone is the
+        // client's own, so two clients may well use the same one. Each entry
+        // also carries a unique token because clients may reuse request ids.
         std::unordered_map<std::string, std::uint64_t> inflightIds_;
         std::unordered_map<std::string, std::uint64_t> cancelledIds_;
         std::uint64_t nextInflightToken_ = 0;

@@ -61,7 +61,7 @@ namespace fsqlmcp
                 auto call = pgSelectCall( "fractal_text_to_sql", {
                     PgBind::s( "text", a.at( "question" ).get<std::string>() ),
                     a.contains( "table_names" ) && !a.at( "table_names" ).is_null()
-                        ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ) )
+                        ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ).as( "table_names" ) )
                         : std::nullopt }, false );
                 const auto r = db.callScalar( call.first, call.second );
                 if( !r ) return Json( nullptr );
@@ -82,7 +82,7 @@ namespace fsqlmcp
             [&db]( const Json& a, CallCtx& ) {
                 auto call = pgSelectCall( "fractal_schema_context", {
                     a.contains( "table_names" ) && !a.at( "table_names" ).is_null()
-                        ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ) )
+                        ? std::optional<PgBind>( PgBind::textArr( vectors::stringArrayToJsonText( a.at( "table_names" ), "table_names" ) ).as( "table_names" ) )
                         : std::nullopt,
                     bindIf( a, "query_hint", "text" ) }, false );
                 const auto r = db.callScalar( call.first, call.second );

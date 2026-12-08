@@ -382,6 +382,10 @@ COMMENT ON FUNCTION fractal_index_refresh(text) IS
   'Fold the rows added since the build into the index cells as a new generation, without retraining. Returns name, added, rows, generation and refreshed. '
   'Deleted rows and changed vectors are not touched: rebuild when fractal_index_info advises it.';
 
+-- Raises an error when reached from a statement the model wrote; the functions below that change state call it first.
+CREATE FUNCTION _fractal_require_direct_call(function_name text) RETURNS void
+AS 'MODULE_PATHNAME', '_fractal_require_direct_call' LANGUAGE C VOLATILE STRICT;
+
 CREATE FUNCTION fractal_index_candidates(table_name text, vector_col text, query float8[], options jsonb DEFAULT '{}') RETURNS int8[]
 AS 'MODULE_PATHNAME', 'fractal_index_candidates' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION fractal_index_candidates(text, text, float8[], jsonb) IS
@@ -694,6 +698,7 @@ DECLARE
     v_trg       text;
     v_tbl_ident text;
 BEGIN
+    PERFORM _fractal_require_direct_call('fractal_vectorizer_create');
     -- Canonicalize source_table through ::regclass ONCE, up front, and
     -- use its text form (v_tbl_ident) for every dynamic-SQL identifier
     -- slot below via %s, never %I again. Why: regclass's own text output
@@ -837,6 +842,7 @@ COMMENT ON FUNCTION fractal_vectorizer_create(text, text, text, jsonb) IS
 -- error) -- the only real failure mode is an id that doesn't exist.
 CREATE FUNCTION fractal_vectorizer_pause(vectorizer_id bigint) RETURNS void AS $$
 BEGIN
+    PERFORM _fractal_require_direct_call('fractal_vectorizer_pause');
     UPDATE fractal_vectorizers SET enabled = false WHERE id = vectorizer_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'fractal_vectorizer_pause: no vectorizer with id %', vectorizer_id;
@@ -857,6 +863,7 @@ COMMENT ON FUNCTION fractal_vectorizer_pause(bigint) IS
 
 CREATE FUNCTION fractal_vectorizer_resume(vectorizer_id bigint) RETURNS void AS $$
 BEGIN
+    PERFORM _fractal_require_direct_call('fractal_vectorizer_resume');
     UPDATE fractal_vectorizers SET enabled = true WHERE id = vectorizer_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'fractal_vectorizer_resume: no vectorizer with id %', vectorizer_id;
@@ -885,6 +892,7 @@ DECLARE
     v_csrc text;
     v_ctrg text;
 BEGIN
+    PERFORM _fractal_require_direct_call('fractal_vectorizer_drop');
     SELECT source_table INTO v_tbl FROM fractal_vectorizers WHERE id = vectorizer_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'fractal_vectorizer_drop: no vectorizer with id %', vectorizer_id;
@@ -975,6 +983,7 @@ DECLARE
     ens_c          text[] := '{}';
     ens_i          int;
 BEGIN
+    PERFORM _fractal_require_direct_call('fractal_vectorizer_process_queue');
     -- A NULL batch size is refused here, before anything runs. The default
     -- (100) applies when the argument is left out, but an explicit NULL
     -- arrives here as NULL, and LIMIT NULL means no limit at all: the one
@@ -2219,6 +2228,7 @@ COMMENT ON FUNCTION fractal_cross_modal_search(text, text, fractal_vector, fract
 --   text_to_sql_max_attempts        int     reload        no
 --   text_to_sql_allowed_statements  enum    reload        no
 --   text_to_sql_use_review          bool    reload        no
+--   auto_execute                    enum    reload        no
 --   agent_partial_reasoning_fail    bool    session       no
 --   enterprise_lib                  string  reload        yes
 --   enterprise_ledger_key           string  session       yes
@@ -2239,7 +2249,7 @@ CREATE FUNCTION fractal_config_set(key text, value text) RETURNS text
 
 COMMENT ON FUNCTION fractal_config_set(text, text) IS
   'Sets one FractalSQL configuration key, typed and validated per key, and returns the canonical value that was applied. This is the SQL-callable wrapper over the extension''s fractalsql.* GUCs -- it does NOT introduce a second configuration store: the value written IS the GUC''s own value, so current_setting(), SHOW and pg_settings agree with it. The GUCs keep working exactly as before via SET and ALTER SYSTEM. '
-  'KEYS: reasoning_plugin (string), http_url (string), http_token (string), http_model (string), http_allow_plaintext (bool), http_embed_url (string), http_embed_model (string), http_think (string), http_think_provider (string), http_native_url (string), http_response_mode (string), http_num_ctx (int 0..1048576), text_to_sql_max_attempts (int 1..10), text_to_sql_allowed_statements (enum: select | select_insert_update), text_to_sql_use_review (bool), agent_partial_reasoning_fail (bool), enterprise_lib (string), enterprise_ledger_key (string), enterprise_require_signature (bool). Both the bare key ("http_url") and the GUC spelling ("fractalsql.http_url") are accepted, case-insensitively; an unknown key raises an error listing the known ones. '
+  'KEYS: reasoning_plugin (string), http_url (string), http_token (string), http_model (string), http_allow_plaintext (bool), http_embed_url (string), http_embed_model (string), http_think (string), http_think_provider (string), http_native_url (string), http_response_mode (string), http_num_ctx (int 0..1048576), text_to_sql_max_attempts (int 1..10), text_to_sql_allowed_statements (enum: select | select_insert_update), text_to_sql_use_review (bool), auto_execute (enum: off | on | strict), agent_partial_reasoning_fail (bool), enterprise_lib (string), enterprise_ledger_key (string), enterprise_require_signature (bool). Both the bare key ("http_url") and the GUC spelling ("fractalsql.http_url") are accepted, case-insensitively; an unknown key raises an error listing the known ones. '
   'VALUE FORMS: an int key rejects anything that is not an integer and anything outside its range; a bool key accepts on/off/true/false/yes/no/1/0/t/f/y/n (case-insensitive) and is stored as on/off; an enum key accepts only its listed members; a string key accepts any text up to 8192 bytes. The value is validated BEFORE it is applied, so a rejected value is never partially written. '
   'PRIVILEGE: a key whose GUC carries GUC_SUPERUSER_ONLY (reasoning_plugin, http_url, http_token, http_model, http_allow_plaintext, http_embed_url, http_embed_model, http_think, http_think_provider, http_native_url, http_response_mode, http_num_ctx, enterprise_lib, enterprise_ledger_key, enterprise_require_signature) can only be changed by a superuser -- the same rule PostgreSQL applies to that flag elsewhere. '
   'SCOPE: most keys are PGC_SIGHUP (reload-scoped), so a session cannot change them -- exactly as a bare SET cannot. Such a key raises an error naming the ALTER SYSTEM + pg_reload_conf() path instead of silently doing nothing. agent_partial_reasoning_fail (PGC_USERSET) and enterprise_ledger_key (PGC_SUSET) are session-settable.';

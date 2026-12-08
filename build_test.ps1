@@ -93,6 +93,12 @@
                              concurrency_probe.cpp) for mcp\src\
                              concurrency.h's limit/timeout/Token-release
                              branches (mingw g++, no DB)
+      77  work_limits_raise  a work limit RAISED from the environment is
+                             the limit in force: the fingerprint call the
+                             default limit refuses (n_bits x dim past 2^28)
+                             is accepted under a raised limit (2^30), and
+                             a value the engine refuses leaves the default
+                             standing (see build_test.sh Gate 77)
 
 .PARAMETER PgDir
     PostgreSQL server tree (EDB install root or unpacked binaries.zip).
@@ -212,7 +218,7 @@ Set-StrictMode -Version Latest
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RepoRoot
 
-$DefaultGates = @('01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','22','23','24','25','26','27','28','29','30','31','32','33','38','39','40','41','42','43','44','45','46','47','48','50','51','52','53','54','55','56','57','58','59','60','61','63','64','65','66','67','68','69','70','72')
+$DefaultGates = @('01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19','20','22','23','24','25','26','27','28','29','30','31','32','33','38','39','40','41','42','43','44','45','46','47','48','50','51','52','53','54','55','56','57','58','59','60','61','63','64','65','66','67','68','69','70','72','75','77')
 $QuickGates   = @('01','02')
 $FuzzGates    = @('21','49')
 
@@ -515,6 +521,14 @@ function Build-AsanExtension {
     $commonCompileArgs = @(
         '/nologo', '/MT', '/O2', '/fsanitize=address', '/Zi', '/c',
         '/DWIN32', '/D_WINDOWS', '/D_CRT_SECURE_NO_WARNINGS', '/DFSQL_STATIC', '/DFSQL_FAULT_INJECT',
+        # /Fd + a clean slate: /Zi writes the compiler's debug database to
+        # vc140.pdb in the working directory unless told otherwise, and one
+        # left by an older MSVC has a format the current compiler refuses --
+        # C1051 "program database file ... has an obsolete format, delete it
+        # and recompile", a build failure with nothing wrong in the source.
+        # Keep the database in this build's own output directory (not the
+        # repository root, where it is also untracked litter).
+        "/Fd$(Join-Path $outDir 'fractalsql-compile.pdb')",
         "/I$(Join-Path $pgServerInc 'port\win32_msvc')",
         "/I$(Join-Path $pgServerInc 'port\win32')",
         "/I$pgServerInc",
@@ -522,6 +536,11 @@ function Build-AsanExtension {
         "/I$inc"
     )
 
+    # Clear the previous compile database: the /Fd path above is reused
+    # across this build's four compilations, and a file left by another
+    # toolchain is a format the compiler refuses (C1051).
+    $compilePdb = Join-Path $outDir 'fractalsql-compile.pdb'
+    if (Test-Path -LiteralPath $compilePdb) { Remove-Item -Force -LiteralPath $compilePdb }
     & cl.exe @commonCompileArgs "/Fo$fractalsqlObj" $src
     if ($LASTEXITCODE -ne 0) { throw "ASan compile failed for fractalsql.c (exit $LASTEXITCODE)" }
     & cl.exe @commonCompileArgs "/Fo$fractalsqlParseObj" $srcParse
@@ -543,6 +562,12 @@ function Build-AsanExtension {
 
     # bcrypt.lib: the vendored community-sovereign-c.lib includes
     # src/diversify/entropy.c, which calls BCryptGenRandom on Windows.
+    # The linker's own PDB sits beside the DLL and is reused when it
+    # exists there; one written by a different toolchain is LNK1207
+    # ("incompatible PDB format"). It is an output of this link, so the
+    # previous one goes first -- same reasoning as the compile PDB above.
+    $linkPdb = Join-Path $outDir 'fractalsql.pdb'
+    if (Test-Path -LiteralPath $linkPdb) { Remove-Item -Force -LiteralPath $linkPdb }
     $linkArgs = @(
         '/nologo', '/LD',
         $fractalsqlObj,
@@ -603,6 +628,12 @@ function Build-UbsanExtension {
     $commonCompileArgs = @(
         '/nologo', '/MD', '/O2', '-fsanitize=undefined', '/Zi', '/c',
         '/DWIN32', '/D_WINDOWS', '/D_CRT_SECURE_NO_WARNINGS', '/DFSQL_STATIC', '/DFSQL_FAULT_INJECT',
+        # /Fd + a clean slate: see Build-AsanExtension's comment. A debug
+        # database from another toolchain has a format the compiler refuses
+        # (C1051), and the default location -- the working directory -- is
+        # the repository root, so it is kept in this build's output
+        # directory instead.
+        "/Fd$(Join-Path $outDir 'fractalsql-compile.pdb')",
         "/I$(Join-Path $pgServerInc 'port\win32_msvc')",
         "/I$(Join-Path $pgServerInc 'port\win32')",
         "/I$pgServerInc",
@@ -625,6 +656,11 @@ function Build-UbsanExtension {
         '-Wno-error=incompatible-pointer-types'
     )
 
+    # Clear the previous compile database: see Build-AsanExtension's
+    # comment. A file left by another toolchain is a format the compiler
+    # refuses (C1051).
+    $compilePdb = Join-Path $outDir 'fractalsql-compile.pdb'
+    if (Test-Path -LiteralPath $compilePdb) { Remove-Item -Force -LiteralPath $compilePdb }
     & $script:ClangCl @commonCompileArgs "/Fo$fractalsqlObj" $src
     if ($LASTEXITCODE -ne 0) { throw "UBSan compile failed for fractalsql.c (exit $LASTEXITCODE)" }
     & $script:ClangCl @commonCompileArgs "/Fo$fractalsqlParseObj" $srcParse
@@ -644,6 +680,12 @@ function Build-UbsanExtension {
     & $script:ClangCl @commonCompileArgs "/Fo$fractalsqlIndexObj" $srcIndex
     if ($LASTEXITCODE -ne 0) { throw "UBSan compile failed for fractalsql_index.c (exit $LASTEXITCODE)" }
 
+    # The linker's own PDB sits beside the DLL and is reused when it
+    # exists there; one written by a different toolchain is LNK1207
+    # ("incompatible PDB format"). Same reasoning as the compile PDB
+    # above: it is an output of this link, so the previous one goes first.
+    $linkPdb = Join-Path $outDir 'fractalsql.pdb'
+    if (Test-Path -LiteralPath $linkPdb) { Remove-Item -Force -LiteralPath $linkPdb }
     $linkArgs = @(
         '/nologo', '/LD',
         $fractalsqlObj,
@@ -719,6 +761,40 @@ function BuildTestPlugins {
 }
 
 # --- cluster setup/teardown ----------------------------------------------
+
+# The postmaster reads PGPORT/PGDATESTYLE/PGCLIENTENCODING out of its own
+# environment at startup (upstream guc.c's InitializeGUCOptionsFromEnvironment,
+# which SetConfigOption()s them as PGC_S_ENV_VAR) and an EMPTY value there is
+# a hard FATAL before the server ever reads postgresql.conf:
+#
+#   FATAL:  invalid value for parameter "port": ""
+#
+# So a PGPORT that this script inherited as an empty string makes the server
+# refuse to start at all -- and this script's own gates are a plausible source
+# of exactly that: several of them save/restore PGPORT around a child process,
+# and a restore that writes back an empty string instead of removing the
+# variable leaves PGPORT="" behind for every later pg_ctl start.
+#
+# This helper is the single place that decides what the server's environment
+# looks like: PGPORT is REMOVED (not emptied) when it is unset or empty, so
+# the postmaster falls back to the port in postgresql.conf, and the two
+# formatting variables are handled the same way. Everything else is inherited
+# unchanged -- the gates that need a variable in the server's environment
+# (FRACTALSQL_FINGERPRINT_WORK_LIMIT and friends) set it in the script's own
+# environment and rely on it being inherited, so nothing else is touched.
+#
+# Applied to the ProcessStartInfo of a pg_ctl start: with UseShellExecute=$false
+# the child inherits this process's environment, and $psi.Environment is that
+# inherited set -- so removing a key from it removes it from the server too.
+function Set-ServerEnv($psi) {
+    foreach ($k in @('PGPORT', 'PGDATESTYLE', 'PGCLIENTENCODING')) {
+        # An empty value is the fatal case; removing the variable entirely is
+        # the same as never having set it, which is what "unset" means here.
+        if ($psi.Environment.ContainsKey($k) -and $psi.Environment[$k] -eq '') { $psi.Environment.Remove($k) }
+    }
+    return $psi
+}
+
 function PgSetup {
     # pg_ctl start (below) runs postgres.exe DETACHED from this script's
     # own process tree -- killing a previous run's pwsh/build_test.ps1
@@ -772,6 +848,11 @@ function PgSetup {
     $initdbPsi.RedirectStandardOutput = $true
     $initdbPsi.RedirectStandardError  = $true
     $initdbPsi.UseShellExecute = $false
+    # initdb runs the same GUC bootstrap as the server (upstream
+    # InitializeGUCOptionsFromEnvironment), so an empty PGPORT in the
+    # inherited environment kills it too -- "FATAL: invalid value for
+    # parameter "port": """ -- before it has created a cluster at all.
+    [void](Set-ServerEnv $initdbPsi)
     $initdbProc = [System.Diagnostics.Process]::Start($initdbPsi)
     $initdbOutTask = $initdbProc.StandardOutput.ReadToEndAsync()
     $initdbErrTask = $initdbProc.StandardError.ReadToEndAsync()
@@ -887,6 +968,9 @@ function PgSetup {
     $psi.FileName = "$Bin\pg_ctl.exe"
     foreach ($a in @('-D', $DataDir, '-w', '-l', (Join-Path $DataDir 'log'), 'start')) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
+    # See Set-ServerEnv: an empty PGPORT in the inherited environment is fatal
+    # to the postmaster, which would fail the very first start of the run.
+    [void](Set-ServerEnv $psi)
     $proc = [System.Diagnostics.Process]::Start($psi)
     if (-not $proc.WaitForExit(60000)) {
         try { $proc.Kill($true) } catch { }
@@ -1040,7 +1124,7 @@ function PgSwapPlugin($path) {
 
 function Gate02Smoke {
     $ver = Psql -Sql "SELECT fractal_version();"
-    if ($ver -eq '2.0.23') { Pass "02 smoke: version=$ver" } else { Fail "02 smoke: version='$ver' (want 2.0.23)" }
+    if ($ver -eq '2.0.24') { Pass "02 smoke: version=$ver" } else { Fail "02 smoke: version='$ver' (want 2.0.24)" }
     $r = Psql -Sql @"
 WITH q AS (SELECT fractal_sfs_converge(ARRAY[0.6,0.8]::float8[],100,50,2) AS v)
 SELECT CASE WHEN sqrt(v[1]*v[1]+v[2]*v[2])>1e-9
@@ -3623,7 +3707,13 @@ function Gate49McpFuzz {
             $fz = if ($t -eq 'fuzz_mcp_jsonrpc') { @('-fsanitize=address', '-DFSQL_FUZZ_STANDALONE') }
                   else { @('-fsanitize=fuzzer,address') }
             $exe = Join-Path $fuzzDir "$t.exe"
-            $compileArgs = @('-std:c++17', '/EHsc', '/O1', '/Zi', '/DNOMINMAX',
+            # /Fd: /Zi writes the compiler's debug database to vc140.pdb in
+            # the working directory (the repository root) unless told
+            # otherwise, and one left by an older MSVC has a format the
+            # compiler refuses: C1051 "program database file ... has an
+            # obsolete format, delete it and recompile". Keep it in the
+            # fuzz build's own directory.
+            $compileArgs = @('-std:c++17', '/EHsc', '/O1', '/Zi', "/Fd$(Join-Path $fuzzDir "$t.pdb")", '/DNOMINMAX',
                 '-D_DISABLE_STRING_ANNOTATION', '-D_DISABLE_VECTOR_ANNOTATION') + $fz + @(
                 "-I$(Join-Path $RepoRoot 'mcp\src')", "-I$(Join-Path $RepoRoot 'mcp\vendor')",
                 "-I$opensslInc", "-I$(Join-Path $PgDir 'include')",
@@ -3734,8 +3824,20 @@ function Invoke-PyDriver {
         return ($out + $err)
     }
     finally {
-        foreach ($k in $Env.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
-        foreach ($k in $savedPg.Keys) { [Environment]::SetEnvironmentVariable($k, $savedPg[$k]) }
+        # Restore each variable to the value it had, and REMOVE it again when
+        # it was not set before. SetEnvironmentVariable(name, $null) does NOT
+        # remove a variable -- it sets it to the EMPTY STRING -- and an empty
+        # PGPORT is fatal to the postmaster (see Set-ServerEnv), so a restore
+        # that wrote it back as "" would poison every later pg_ctl start in
+        # this run. The same applies to the driver-specific variables below.
+        foreach ($k in $Env.Keys) {
+            if ($null -eq $saved[$k]) { Remove-Item ("Env:\" + $k) -ErrorAction SilentlyContinue }
+            else { [System.Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+        }
+        foreach ($k in $savedPg.Keys) {
+            if ($null -eq $savedPg[$k]) { Remove-Item ("Env:\" + $k) -ErrorAction SilentlyContinue }
+            else { [System.Environment]::SetEnvironmentVariable($k, $savedPg[$k], 'Process') }
+        }
     }
 }
 
@@ -3959,6 +4061,8 @@ INSERT INTO bt_da_bad VALUES (1,ARRAY[0.9,0.1,0.0]::float8[]),(2,ARRAY[0.0,0.9,0
     $r = Psql "SELECT diversity_quotient IS NOT NULL FROM fractal_agent_feedback_audit('bt_da_catalog','emb',ARRAY[0.5,0.5,0.5]::float8[],'bt_da_warmup','emb',8,3);"
     if ("$r".Trim() -eq 't') { Pass '70 domain_agents: feedback_audit computes a diversity quotient' }
     else { Fail "70 domain_agents: feedback_audit='$r'" }
+    # later gates expect the default mock plugin
+    PgSwapPlugin $Mock | Out-Null
 }
 
 function Gate71LedgerChain {
@@ -4917,6 +5021,10 @@ function Restart-PgCluster {
         $psi.FileName = "$Bin\pg_ctl.exe"
         foreach ($a in (@('-D', $DataDir) + $PgCtlArgs)) { $psi.ArgumentList.Add($a) }
         $psi.UseShellExecute = $false
+        # A PGPORT left empty in this process's environment is fatal to the
+        # postmaster (see Set-ServerEnv) -- strip it from the child's
+        # environment so a restart cannot be poisoned by it.
+        [void](Set-ServerEnv $psi)
         $proc = [System.Diagnostics.Process]::Start($psi)
         if (-not $proc.WaitForExit($TimeoutMs)) {
             try { $proc.Kill($true) } catch { Write-Verbose "best-effort: process tree kill failed (process may have already exited): $($_.Exception.Message)" }
@@ -5524,6 +5632,9 @@ function Gate31EnterpriseMock {
         $psi.FileName = "$Bin\pg_ctl.exe"
         foreach ($a in (@('-D', $DataDir) + $PgCtlArgs)) { $psi.ArgumentList.Add($a) }
         $psi.UseShellExecute = $false
+        # See Set-ServerEnv: an empty PGPORT in the inherited environment is
+        # fatal to the postmaster.
+        [void](Set-ServerEnv $psi)
         $proc = [System.Diagnostics.Process]::Start($psi)
         if (-not $proc.WaitForExit($TimeoutMs)) {
             try { $proc.Kill($true) } catch { Write-Verbose "best-effort: process tree kill failed (process may have already exited): $($_.Exception.Message)" }
@@ -7871,7 +7982,7 @@ no plugin search_agent	E:fractal_search_agent: no reasoning plugin loaded	SELECT
     SqlTableRun '46' $rows
     if ($script:TblBad -eq 0) { Pass "46 plugin_config: all $($script:TblN) provider-configuration / no-plugin calls behaved as specified (no backend crash)" }
     foreach ($k in 'http_url','http_token','http_model','http_allow_plaintext','http_embed_url','http_embed_model','http_think',
-                   'http_think_provider','http_native_url','http_response_mode','http_num_ctx','text_to_sql_max_attempts','text_to_sql_allowed_statements',
+                   'http_think_provider','http_native_url','http_response_mode','http_num_ctx','text_to_sql_max_attempts','text_to_sql_allowed_statements','auto_execute',
                    'text_to_sql_use_review') {
         Psql -Sql "ALTER SYSTEM RESET fractalsql.$k;" | Out-Null
     }
@@ -8389,6 +8500,124 @@ function Gate56DestructiveSwitch {
     }
 }
 
+# Gate 75 generated_sql: mirrors build_test.sh -- a statement the model wrote may not change FractalSQL's state.
+function GsAgent($Statement) {
+    Set-Content -Path $SqlFile -Value $Statement -NoNewline
+    return (Psql -Sql "SELECT execution_status || '|' || coalesce(result_json::text,'') FROM fractal_sql_agent('q', ARRAY['bt_gs'], 1, true);") -join "`n"
+}
+
+function GsExpect($Statement, $Status, $Want, $Label) {
+    $r = GsAgent $Statement
+    if ($r.StartsWith("$Status|") -and $r.Contains($Want)) { Pass "75 generated_sql: $Label" }
+    else { Fail "75 generated_sql: $Label -- got '$r'" }
+}
+
+function Gate75GeneratedSql {
+    # the "model's" statements come from the default mock plugin, whatever ran before
+    PgSwapPlugin $Mock | Out-Null
+    $setup = @(
+        'DROP TABLE IF EXISTS bt_gs, bt_gs_audited CASCADE',
+        'CREATE TABLE bt_gs(id int PRIMARY KEY, v float8[])',
+        'INSERT INTO bt_gs SELECT i, ARRAY[i, 1, 0]::float8[] FROM generate_series(1, 20) i',
+        "SELECT fractal_index_create('bt_gs', 'v', jsonb_build_object('name', 'bt_gs_ix', 'nlist', 2))",
+        'CREATE OR REPLACE FUNCTION bt_gs_drop() RETURNS boolean LANGUAGE sql AS $$ SELECT fractal_index_drop(''bt_gs_ix'') $$',
+        'CREATE OR REPLACE FUNCTION bt_gs_pause() RETURNS void LANGUAGE sql AS $$ SELECT fractal_vectorizer_pause(999999) $$',
+        'CREATE TABLE bt_gs_audited(id int)',
+        'CREATE OR REPLACE FUNCTION bt_gs_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM fractal_diversify_disable(); RETURN NEW; END $$',
+        'CREATE TRIGGER bt_gs_t BEFORE INSERT ON bt_gs_audited FOR EACH ROW EXECUTE FUNCTION bt_gs_trg()'
+    )
+    foreach ($q in $setup) { Psql -Sql "$q;" | Out-Null }
+    GsExpect 'SELECT count(*) FROM bt_gs' 'success' 'executed' 'a read runs'
+    GsExpect "SELECT fractal_index_drop('bt_gs_ix')" 'validation_failed' 'fractal_index_drop' 'an index drop is refused by name (select)'
+    GsExpect 'SELECT bt_gs_drop()' 'execution_failed' 'not available to generated SQL' 'an index drop through a wrapper is refused when it runs'
+    GsExpect 'SELECT bt_gs_pause()' 'execution_failed' 'not available to generated SQL' 'a vectorizer change through a wrapper is refused when it runs'
+    $r = Psql -Sql 'SELECT bt_gs_drop();'
+    if ($r -eq 't') { Pass '75 generated_sql: the caller can still make the same call' } else { Fail "75 generated_sql: the caller's own call -- got '$r'" }
+
+    if (-not (PgSetGuc -Name 'fractalsql.text_to_sql_allowed_statements' -SetVal "'select_insert_update'" -Want 'select_insert_update')) {
+        Fail '75 generated_sql: GUC did not take effect'; return
+    }
+    GsExpect "SELECT fractal_index_rebuild('bt_gs_ix')" 'validation_failed' 'fractal_index_rebuild' 'the function list applies in select_insert_update mode'
+    GsExpect 'WITH d AS (DELETE FROM bt_gs RETURNING id) SELECT count(*) FROM d' 'validation_failed' 'deletes rows' 'a DELETE inside a CTE is refused in select_insert_update mode'
+    GsExpect 'UPDATE bt_gs SET v = v' 'executed' '' 'an UPDATE still runs in select_insert_update mode'
+    GsExpect 'INSERT INTO bt_gs_audited VALUES (1)' 'executed' '' "a trigger on the user's table may still call FractalSQL"
+    PgSetGuc -Name 'fractalsql.text_to_sql_allowed_statements' -SetVal "'select'" -Want 'select' | Out-Null
+    # fractalsql.auto_execute: off refuses a request to run, strict refuses a statement to be run that reaches the model
+    Psql -Sql "CREATE OR REPLACE FUNCTION bt_gs_ask() RETURNS text LANGUAGE sql AS `$`$ SELECT fractal_reason('q') `$`$;" | Out-Null
+    $v = Psql -Sql "SELECT fractal_config_get('auto_execute');"
+    if ($v -eq 'on') { Pass '75 generated_sql: auto_execute defaults to on' } else { Fail "75 generated_sql: default auto_execute: $v" }
+    $v = Psql -Sql "ALTER SYSTEM SET fractalsql.auto_execute = 'sometimes';"
+    if ($v -match 'invalid value') { Pass '75 generated_sql: an unknown auto_execute value is refused' } else { Fail "75 generated_sql: bad value: $v" }
+    if (-not (PgSetGuc -Name 'fractalsql.auto_execute' -SetVal "'off'" -Want 'off')) { Fail '75 generated_sql: auto_execute=off did not take effect'; return }
+    $v = GsAgent 'SELECT count(*) FROM bt_gs'
+    if ($v -match 'execution is disabled') { Pass '75 generated_sql: off refuses a request to run' } else { Fail "75 generated_sql: off: $v" }
+    $v = Psql -Sql "SELECT execution_status FROM fractal_sql_agent('q', ARRAY['bt_gs'], 1, false);"
+    if ($v -eq 'success') { Pass '75 generated_sql: off still returns validated SQL' } else { Fail "75 generated_sql: off without execution: $v" }
+    if (-not (PgSetGuc -Name 'fractalsql.auto_execute' -SetVal "'strict'" -Want 'strict')) { Fail '75 generated_sql: auto_execute=strict did not take effect'; return }
+    GsExpect "SELECT fractal_reason('q')" 'validation_failed' 'calls the model' 'strict refuses a statement that calls the model'
+    GsExpect 'SELECT bt_gs_ask()' 'execution_failed' 'not available to generated SQL' 'strict refuses a model call through a function when it runs'
+    GsExpect 'SELECT count(*) FROM bt_gs' 'success' 'executed' 'strict still runs an ordinary read'
+    Psql -Sql "ALTER SYSTEM RESET fractalsql.auto_execute;" | Out-Null
+    Psql -Sql "SELECT pg_reload_conf();" | Out-Null
+    Start-Sleep -Seconds 1
+    GsExpect 'SELECT bt_gs_ask()' 'success' 'executed' 'on runs a statement that calls the model'
+    Psql -Sql 'DROP FUNCTION IF EXISTS bt_gs_ask();' | Out-Null
+    $n = Psql -Sql 'SELECT count(*) FROM bt_gs;'
+    if ($n -eq '20') { Pass '75 generated_sql: no row was deleted' } else { Fail "75 generated_sql: rows after the run: $n" }
+    foreach ($q in @('DROP TABLE IF EXISTS bt_gs, bt_gs_audited CASCADE', 'DROP FUNCTION IF EXISTS bt_gs_drop(), bt_gs_pause(), bt_gs_trg()')) { Psql -Sql "$q;" | Out-Null }
+}
+
+# Gate 77 work_limits_raise: mirrors build_test.sh -- a work limit RAISED from the environment is the
+# limit in force. The engine holds the limits process-wide and reads them once, when the extension is
+# loaded, so they are set in the postmaster's environment and the cluster is restarted to pick them up.
+# The probe is the fingerprint, whose cost is n_bits x dim: 70000 bits over 4096 values is past the
+# default limit (2^28) and inside a raised one (2^30), so the same call is refused by the default and
+# accepted by the raised limit. A value the engine refuses leaves the default standing.
+function Gate77WorkLimitsRaise {
+    $q = "SELECT octet_length(fractal_state_fingerprint(ARRAY(SELECT 0.5::float8 FROM generate_series(1,4096)), 70000, 0.0));"
+    # the default limit refuses the call, and says which limit refused it
+    $r = Psql -Sql $q
+    if ($r -match 'must not exceed 268435456') {
+        Pass '77 work_limits_raise: the default limit refuses the fingerprint'
+    }
+    else {
+        Fail "77 work_limits_raise: the default limit did not refuse the fingerprint -- got '$r'"
+    }
+    # a raised limit accepts it: the postmaster is restarted with the variable
+    $env:FRACTALSQL_FINGERPRINT_WORK_LIMIT = '1073741824'
+    if (-not (Restart-PgCluster)) {
+        Fail '77 work_limits_raise: could not restart the cluster with FRACTALSQL_FINGERPRINT_WORK_LIMIT=1073741824'
+        Remove-Item Env:\FRACTALSQL_FINGERPRINT_WORK_LIMIT -ErrorAction SilentlyContinue
+        Restart-PgCluster | Out-Null
+        return
+    }
+    $r = Psql -Sql $q
+    if ($r -eq '8750') {
+        Pass '77 work_limits_raise: a raised fingerprint work limit accepts the call the default refuses'
+    }
+    else {
+        Fail "77 work_limits_raise: a raised fingerprint work limit did not accept the call -- got '$r'"
+    }
+    # a value the engine refuses leaves the default standing
+    $env:FRACTALSQL_FINGERPRINT_WORK_LIMIT = 'notanumber'
+    if (-not (Restart-PgCluster)) {
+        Fail '77 work_limits_raise: could not restart the cluster with an invalid FRACTALSQL_FINGERPRINT_WORK_LIMIT'
+        Remove-Item Env:\FRACTALSQL_FINGERPRINT_WORK_LIMIT -ErrorAction SilentlyContinue
+        Restart-PgCluster | Out-Null
+        return
+    }
+    $r = Psql -Sql $q
+    if ($r -match 'must not exceed 268435456') {
+        Pass '77 work_limits_raise: a limit the engine refuses leaves the default standing'
+    }
+    else {
+        Fail "77 work_limits_raise: a limit the engine refuses changed the default -- got '$r'"
+    }
+    # restore a clean postmaster environment for the later gates
+    Remove-Item Env:\FRACTALSQL_FINGERPRINT_WORK_LIMIT -ErrorAction SilentlyContinue
+    if (-not (Restart-PgCluster)) { Warn '77 work_limits_raise: could not restart the cluster to restore the clean baseline environment' }
+}
+
 function RunGates($gates) {
     Write-Information "== PG$PgMajor (Windows) ==" -InformationAction Continue
     if ($gates -contains '01') {
@@ -8482,6 +8711,8 @@ function RunGates($gates) {
                 '55' { Gate55LedgerEnv }
                 '56' { Gate56DestructiveSwitch }
                 '72' { Gate72EnterpriseSignatureReal }
+                '75' { Gate75GeneratedSql }
+                '77' { Gate77WorkLimitsRaise }
             }
         }
         PgTeardown

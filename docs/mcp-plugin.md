@@ -175,7 +175,7 @@ edition back:
 
 ```
 > use the fractal_version tool
-→ {"version": "2.0.23", "edition": "Community"}
+→ {"version": "2.0.24", "edition": "Community"}
 ```
 
 A Community edition string with enterprise-tier tools returning
@@ -469,7 +469,10 @@ stdio the server holds **one** persistent connection for its lifetime (a
 desktop client is one user); on the HTTP transport every MCP-Session-Id gets
 its own dedicated database connection, never shared with another client, and
 a client's `$ /cancel` cancels the in-flight query on *its own* connection
-(`PQcancel` out-of-band, late results discarded).
+(`PQcancel` out-of-band, late results discarded). A cancel reaches only the
+call the cancelling client made: the in-flight calls are keyed by the client
+and the request id together, so two clients using the same request id do not
+interfere with each other.
 
 **Connection lifecycle (HTTP).** Every HTTP response carries
 `Connection: close`, and every connection serves exactly one request: the
@@ -989,7 +992,7 @@ narrow, compose-only exception to the least-privilege advice above.
 | `error_class: "connectivity"` | The DB, or the upstream LLM provider inside the engine, was unreachable/timed out. Not the caller's problem — retry later or alert the operator. |
 | Agent result whose `answer` starts with `reasoning_step_failed:` (the C-native `fractal_search_agent`/`fractal_rag_agent`) | Not an error: the agent's computed data half is real and complete, its LLM step failed (provider down/misconfigured — see the `connectivity` row). `fractalsql.agent_partial_reasoning_fail` is on (this server sets it per session; `FSQL_MCP_AGENT_PARTIAL=false` restores the raising behavior). Re-run later for the reasoned half, or check whether you're treating the LLM column as data. |
 | Agent result whose `rationale`/`triage_summary`/`reason`/`analysis` field is `null` while a companion `reasoning_step_failed` field carries the error (the thirteen PL/pgSQL agents) | Not an error: same posture as the row above -- the computed data half is real and complete, the LLM step failed. The two-column contract is the relational form of the `{"<llm>":null,"reasoning_step_failed":"<error>"}` JSON shape, so test the LLM field for `null` rather than sniffing a marker prefix. A missing reasoning plugin is a setup mistake and raises even with the flag on. |
-| `version skew` warning in the server log | The MCP server ships against `fractalsql` `2.0.23` and the target DB reports another `fractal_version()`. Surface mismatches are possible — check the docs' compat matrix (warning only; not a startup failure). |
+| `version skew` warning in the server log | The MCP server ships against `fractalsql` `2.0.24` and the target DB reports another `fractal_version()`. Surface mismatches are possible — check the docs' compat matrix (warning only; not a startup failure). |
 | `server busy` | A concurrency cap was hit (`FSQL_MCP_MAX_CONCURRENT_*`). Retry later; the call was never dispatched. |
 | `fractal_detect_collapse` returns null | No search has run yet on this session, or Diversify is off. Run a search (with Diversify enabled) first. |
 | DFA/box-count results that look like noise | Under-sized input: DFA wants ~24+ points (16 documented), box-counting hundreds, morphology ~256+. The tool descriptions carry the empirically-verified minimums. |

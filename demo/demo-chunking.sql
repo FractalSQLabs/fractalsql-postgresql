@@ -20,6 +20,20 @@ SELECT e->>'no' AS no, e->>'text' AS chunk
 
 \echo
 \echo === 2. A vectorizer that chunks ===
+-- A vectorizer and an index can outlive their tables, so remove any left by an earlier run.
+DO $$
+DECLARE
+    v_id bigint;
+BEGIN
+    SELECT id INTO v_id FROM fractal_vectorizers
+     WHERE source_table = 'chunk_demo_docs_chunks' AND text_col = 'chunk_text' AND embedding_col = 'embedding';
+    IF v_id IS NOT NULL THEN
+        PERFORM fractal_vectorizer_drop(v_id);
+    END IF;
+    IF EXISTS (SELECT 1 FROM fractal_index_list() WHERE name = 'chunk_demo_docs_chunks_embedding') THEN
+        PERFORM fractal_index_drop('chunk_demo_docs_chunks_embedding');
+    END IF;
+END $$;
 DROP TABLE IF EXISTS chunk_demo_docs_chunks;
 DROP TABLE IF EXISTS chunk_demo_docs CASCADE;
 CREATE TABLE chunk_demo_docs (id int PRIMARY KEY, title text, body text);

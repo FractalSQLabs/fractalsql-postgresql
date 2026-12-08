@@ -34,11 +34,11 @@ namespace fsqlmcp
     // spelling is accepted too). http_token is deliberately absent: it is a
     // secret that is never set or read back through MCP; it belongs in the
     // operator's postgresql.conf or environment.
-    static const std::array<const char*, 22> kKnownKeys{
+    static const std::array<const char*, 23> kKnownKeys{
         "reasoning_plugin", "http_url", "http_model", "http_allow_plaintext",
         "http_embed_url", "http_embed_model", "http_think", "http_think_provider",
         "http_native_url", "http_response_mode", "http_num_ctx", "text_to_sql_max_attempts",
-        "text_to_sql_allowed_statements", "text_to_sql_use_review",
+        "text_to_sql_allowed_statements", "text_to_sql_use_review", "auto_execute",
         "enterprise_lib", "enterprise_require_signature", "enterprise_ledger_key",
         "ledger_retention", "agent_partial_reasoning_fail",
         "agent_use_index", "agent_index_min_rows", "agent_context_row_bytes"
@@ -174,7 +174,7 @@ namespace fsqlmcp
             } } );
         t.back().description = "Confirms the FractalSQL install is alive and which edition (Community/Enterprise) "
             "is active: fractal_version() and fractal_edition(). The one-line sanity check after installing; "
-            "expect a real edition/version back (e.g. Community|2.0.20), plus a startup warning if the engine "
+            "expect a real edition/version back (e.g. Community|2.0.24), plus a startup warning if the engine "
             "version differs from what this server was built against (the version-skew guard warns, never hard-fails).";
 
         // The config-key tools over the engine's GUCs, per-session scoped
@@ -186,14 +186,14 @@ namespace fsqlmcp
                                     "http_url, http_model, http_allow_plaintext, http_embed_url, "
                                     "http_embed_model, http_think, http_think_provider, http_native_url, "
                                     "http_response_mode, http_num_ctx, text_to_sql_max_attempts, text_to_sql_allowed_statements, "
-                                    "text_to_sql_use_review, enterprise_lib, enterprise_require_signature, "
+                                    "text_to_sql_use_review, auto_execute (off, on or strict), enterprise_lib, enterprise_require_signature, "
                                     "enterprise_ledger_key, ledger_retention, agent_partial_reasoning_fail, agent_use_index, "
                                     "agent_index_min_rows, agent_context_row_bytes. "
                                     "SCOPE, per key (the engine's own GUC contexts, from src/fractalsql.c): "
                                     "agent_partial_reasoning_fail, agent_use_index (off, on or auto), agent_index_min_rows and "
                                     "agent_context_row_bytes are PGC_USERSET (any user, session-settable); "
                                     "enterprise_ledger_key and ledger_retention are PGC_SUSET (superuser only -- the server's privilege "
-                                    "error surfaces verbatim); the other 15 are PGC_SIGHUP (reload-scoped) and are "
+                                    "error surfaces verbatim); the other 16 are PGC_SIGHUP (reload-scoped) and are "
                                     "changed server-side -- postgres refuses a session-level set of those "
                                     "('cannot be changed now'), so this tool writes them with ALTER SYSTEM SET + "
                                     "pg_reload_conf() and answers 'queued', because that is what they are: the "
@@ -220,7 +220,7 @@ namespace fsqlmcp
                         "unknown config key '" + key + "': fractal_config_set accepts the documented "
                         "keys (reasoning_plugin, http_url, http_model, http_allow_plaintext, http_embed_url, "
                         "http_embed_model, http_think, http_think_provider, http_native_url, http_response_mode, http_num_ctx, "
-                        "text_to_sql_max_attempts, text_to_sql_allowed_statements, text_to_sql_use_review, "
+                        "text_to_sql_max_attempts, text_to_sql_allowed_statements, text_to_sql_use_review, auto_execute, "
                         "enterprise_lib, enterprise_require_signature, enterprise_ledger_key, "
                         "ledger_retention, agent_partial_reasoning_fail, agent_use_index, agent_index_min_rows, "
                         "agent_context_row_bytes); the fractalsql.-prefixed spelling is accepted too — "

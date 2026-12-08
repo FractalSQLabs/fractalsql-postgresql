@@ -418,7 +418,7 @@
       "name": "fractal_vectorizer_status"
     },
     {
-      "description": "Confirms the FractalSQL install is alive and which edition (Community/Enterprise) is active: fractal_version() and fractal_edition(). The one-line sanity check after installing; expect a real edition/version back (e.g. Community|2.0.20), plus a startup warning if the engine version differs from what this server was built against (the version-skew guard warns, never hard-fails).",
+      "description": "Confirms the FractalSQL install is alive and which edition (Community/Enterprise) is active: fractal_version() and fractal_edition(). The one-line sanity check after installing; expect a real edition/version back (e.g. Community|2.0.24), plus a startup warning if the engine version differs from what this server was built against (the version-skew guard warns, never hard-fails).",
       "name": "fractal_version"
     },
     {
@@ -438,5 +438,5 @@
       "name": "fractal_configure_reasoning"
     }
   ],
-  "version": "2.0.23"
+  "version": "2.0.24"
 }

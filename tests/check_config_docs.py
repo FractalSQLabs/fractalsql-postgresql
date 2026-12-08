@@ -64,7 +64,7 @@ def keys():
         return names
     if host == "valkey":
         s = read("src", "module.c")
-        args = set(re.findall(r'"(agent-[a-z-]+)"', s))
+        args = set(re.findall(r'"(agent-[a-z-]+|auto-execute)"', s))
         d = read("service", "daemon", "fractalsqld.c")
         conf = set(re.findall(r'strcmp\(k, "([a-z_]+)"\)', d)) - {"socket_path", "hmac_key_file", "log_file", "max_connections", "idle_timeout_secs", "allowed_uids"}
         return args | conf

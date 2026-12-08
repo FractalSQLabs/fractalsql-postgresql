@@ -24,6 +24,12 @@ OUT      ?= fractalsql-postgresql-mcp
 # linker path), so a bare -lssl -lcrypto fails to link on macOS. The explicit
 # -lssl -lcrypto stays as the fallback when no openssl.pc is found.
 LIBS     := $(shell pkg-config --libs libpq) $(shell pkg-config --libs openssl 2>/dev/null) -lssl -lcrypto -lpthread
+# RPATH: where the linked dylibs are found at run time. A libpq built with
+# @rpath (the EDB per-major archives are) records no absolute path, so the
+# loader needs to be told where to look; an RPATH that names the PostgreSQL
+# the server was built against does that. Empty by default -- a no-op
+# wherever libpq's own install name is absolute.
+RPATH    ?=
 
 # COVERAGE=1: gcda writes must survive a threaded process — this binary runs
 # one std::thread per HTTP connection, and gcov's default per-file counter
@@ -59,7 +65,7 @@ endif
 
 $(OUT): $(OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -o $@ $(OBJ) $(LIBS)
+	$(CXX) $(CXXFLAGS) $(RPATH) -o $@ $(OBJ) $(LIBS)
 
 # -MMD -MP: write a .d file per object so a header change rebuilds every object
 # that includes it (without this, e.g. a class-layout change in db.h left stale
