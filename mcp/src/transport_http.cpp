@@ -1861,6 +1861,11 @@ namespace fsqlmcp
         // SIGHUP always means "reload the token file", with or without TLS.
         // Without a handler the default action would terminate the process.
         std::signal( SIGHUP, onSighup );
+        // A write to a peer that has already gone raises SIGPIPE, whose default action ends the
+        // process without a word: one client that hangs up early would take every other connection
+        // down with it. The write error is handled where it happens, the send fails and that
+        // connection is closed.
+        std::signal( SIGPIPE, SIG_IGN );
         // Install TERM/INT without SA_RESTART so a signal interrupts the
         // blocked accept() and the shutdown drain runs.
         {

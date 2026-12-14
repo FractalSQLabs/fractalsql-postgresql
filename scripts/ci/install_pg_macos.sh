@@ -39,6 +39,8 @@
 #   PG_MAJOR       the major to install          (required; also $1)
 #   EDB_VERSION    the EDB archive's version     (default: the major's latest)
 #   EDB_ITER       the EDB archive's iteration   (default: 1)
+#   PG_SOURCE      "edb" skips Homebrew. The x86_64 cross builds on Apple Silicon need it: the EDB archive
+#                  is universal, while Homebrew's PostgreSQL is arm64 only there.
 
 set -euo pipefail
 
@@ -75,7 +77,7 @@ pc_path="$OPENSSL_PREFIX/lib/pkgconfig"
 
 # ---- Homebrew first. A disabled formula exits non-zero, so the failure is
 # caught here rather than being fatal.
-if brew install "postgresql@$PG_MAJOR" 2>/dev/null; then
+if [[ "${PG_SOURCE:-}" != "edb" ]] && brew install "postgresql@$PG_MAJOR" 2>/dev/null; then
   pg_prefix="$(brew --prefix "postgresql@$PG_MAJOR")"
   pg_pc="$(find "$pg_prefix/lib" -name libpq.pc -print -quit 2>/dev/null || true)"
   if [[ -n "$pg_pc" ]]; then
@@ -88,7 +90,7 @@ if brew install "postgresql@$PG_MAJOR" 2>/dev/null; then
   exit 0
 fi
 
-echo "install_pg_macos: Homebrew has no installable postgresql@$PG_MAJOR (disabled or unavailable); using the EDB binaries archive."
+echo "install_pg_macos: using the EDB binaries archive for PostgreSQL $PG_MAJOR."
 
 # ---- EDB's per-major macOS archive.
 zip_name="postgresql-${EDB_VERSION}-${EDB_ITER}-osx-binaries.zip"

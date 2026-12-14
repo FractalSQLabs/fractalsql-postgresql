@@ -27,7 +27,6 @@ name: build-test
 #              have not each been individually confirmed on CI yet.
 #   darwin-gate-matrix — build_test.sh (the same script, unmodified) on
 #              macos-15 (Apple Silicon) via Homebrew's postgresql@$MAJOR, PG 14-18,
-#              plus PG 17 on macos-15-intel.
 #              Verified end-to-end (all 26 gates) against real Darwin/
 #              x86_64 hardware during development -- see the job's own
 #              comment for the three Darwin-specific bugs that surfaced
@@ -223,9 +222,9 @@ jobs:
           exit $LASTEXITCODE
 
   darwin-gate-matrix:
-    name: build_test.sh pg${{ matrix.pg }} (macOS${{ matrix.runner == 'macos-15-intel' && ' Intel' || '' }})
+    name: build_test.sh pg${{ matrix.pg }} (macOS)
     if: github.event_name != 'schedule'
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -233,14 +232,6 @@ jobs:
       fail-fast: false
       matrix:
         pg: [14, 15, 16, 17, 18]
-        # Apple Silicon for every major; Intel (macos-15-intel, GitHub's last Intel image, available until August
-        # 2027) for PG 17 only, to bound the cost -- release.yml builds every major on both architectures.
-        runner: [macos-15, macos-15-intel]
-        exclude:
-          - { pg: 14, runner: macos-15-intel }
-          - { pg: 15, runner: macos-15-intel }
-          - { pg: 16, runner: macos-15-intel }
-          - { pg: 18, runner: macos-15-intel }
     # build_test.sh's own pg_bindir() already tries `brew --prefix
     # postgresql@$MAJOR` first on Darwin (see build_test.sh's pg_bindir
     # comment) -- same Homebrew-install pattern install-test.yml's
@@ -836,7 +827,7 @@ jobs:
           set -euo pipefail
           V="$(./mcp/fractalsql-postgresql-mcp --version)"
           echo "version: ${V}"
-          test "${V}" = "2.0.24"
+          test "${V}" = "2.0.25"
           LINES="$(./mcp/fractalsql-postgresql-mcp --list-tools | wc -l)"
           # The expected count is READ from the manifest and the safety lock
           # rather than written down here: a hardcoded number goes stale the

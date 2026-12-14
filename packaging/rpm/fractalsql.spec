@@ -12,7 +12,7 @@
 # prebuilt .so from dist/${arch}/fractalsql_pg${pg_major}.so.
 
 Name:           postgresql-%{pg_major}-fractalsql
-Version:        2.0.24
+Version:        2.0.25
 Release:        1%{?dist}
 Summary:        Stochastic Fractal Search extension for PostgreSQL %{pg_major}
 
@@ -116,6 +116,12 @@ install -Dm0644 mcp/manifest.json \
 %{mcpdocdir}/manifest.json
 
 %changelog
+* Mon Dec 14 2026 FractalSQLabs - 2.0.25-1
+- MCP server: both transports, stdio and HTTP, ignore SIGPIPE, so a client that
+  hangs up before reading a reply no longer kills the server.
+- The MCP server's configuration surface and its tool catalog are unchanged in
+  this release.
+
 * Mon Dec 07 2026 FractalSQLabs - 2.0.24-1
 - Work limits are configurable: the search, subset, periodogram, fingerprint
   and geometry bounds are read from the environment when the extension loads

@@ -69,6 +69,9 @@ namespace fsqlmcp
     int runStdioTransport( JsonRpcServer& server, const StdioConfig& cfg )
     {
 #ifndef _WIN32
+        // The client that reads this server's output can hang up first; a write to it then raises
+        // SIGPIPE, whose default action would end the server without a word.
+        std::signal( SIGPIPE, SIG_IGN );
         installTermSignalsNoRestart( onTermSignal );
 #else
         std::signal( SIGTERM, onTermSignal );

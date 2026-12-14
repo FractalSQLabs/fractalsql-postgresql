@@ -1419,7 +1419,7 @@ gate_01_build() {
 
 gate_02_smoke() {
   local ver; ver=$("${PSQL[@]}" -c "SELECT fractal_version();" 2>&1)
-  [[ "$ver" = "2.0.24" ]] && pass "02 smoke: version=$ver" || fail "02 smoke: version='$ver' (want 2.0.24)"
+  [[ "$ver" = "2.0.25" ]] && pass "02 smoke: version=$ver" || fail "02 smoke: version='$ver' (want 2.0.25)"
   # fractal_sfs_converge convergence: cosine similarity to query ~1
   local r; r=$("${PSQL[@]}" -c "
      WITH q AS (SELECT fractal_sfs_converge(ARRAY[0.6,0.8]::float8[],100,50,2) AS v)

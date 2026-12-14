@@ -139,7 +139,7 @@ jobs:
           VERSION=$(docker exec pg psql -U postgres -tAc \
               "SELECT fractal_version();")
           echo "version: ${VERSION}"
-          test "${VERSION}" = "2.0.24"
+          test "${VERSION}" = "2.0.25"
 
           # Convergence sanity check: query = (0.6, 0.8), objective is
           # cosine distance. Cosine distance is magnitude-invariant,
@@ -394,10 +394,10 @@ jobs:
   # macOS: per-(major, arch) tarball. Pure-C — builds the extension with
   # PGXS against a Homebrew PostgreSQL, linking the vendored darwin core
   # archive (include/darwin-<arch>/), and bundles the reasoning plugin +
-  # install.sh. Each architecture is built natively on its own runner: macos-15 (Apple Silicon) for arm64 and
-  # macos-15-intel for x86_64. macos-15-intel is GitHub's last Intel image, available until August 2027
-  # (actions/runner-images#13045); when it goes, so does the Intel macOS package. The bundled MCP server links
-  # Homebrew's libpq and openssl@3 dynamically on both.
+  # install.sh. Both architectures build on macos-15 (Apple Silicon). x86_64 is a
+  # cross build against the universal EDB PostgreSQL and an OpenSSL built from source
+  # (scripts/ci/build_openssl_x86_64.sh), since Homebrew publishes no new Intel bottles; its binaries run under
+  # Rosetta. The bundled MCP server links libpq and openssl@3 dynamically on both.
   # ------------------------------------------------------------------
   build-darwin:
     name: darwin pg${{ matrix.pg }} / ${{ matrix.arch }}
@@ -410,7 +410,7 @@ jobs:
           - arch: arm64
             runner: macos-15
           - arch: x86_64
-            runner: macos-15-intel
+            runner: macos-15
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -437,7 +437,21 @@ jobs:
           chmod +x scripts/ci/install_pg_macos.sh
           PG_MAJOR=${{ matrix.pg }} \
           PG_RPATH_DIR="/Library/PostgreSQL/${{ matrix.pg }}/lib" \
+          PG_SOURCE="${{ matrix.arch == 'x86_64' && 'edb' || '' }}" \
             ./scripts/ci/install_pg_macos.sh ${{ matrix.pg }}
+
+      # Overrides the OpenSSL settings the step above exported: the x86_64 build links the openssl@3 an Intel
+      # Homebrew user has. The extra rpaths find a Homebrew or EDB libpq.
+      - name: x86_64 OpenSSL (Intel)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          bash scripts/ci/build_openssl_x86_64.sh
+          SSL=/usr/local/opt/openssl@3
+          echo "OPENSSL_PREFIX=${SSL}" >> "$GITHUB_ENV"
+          echo "FSQL_OPENSSL_CPPFLAGS=-I${SSL}/include" >> "$GITHUB_ENV"
+          echo "FSQL_OPENSSL_LDFLAGS=-L${SSL}/lib" >> "$GITHUB_ENV"
+          echo "RPATH=-Wl,-rpath,/Library/PostgreSQL/${{ matrix.pg }}/lib -Wl,-rpath,/usr/local/opt/postgresql@${{ matrix.pg }}/lib -Wl,-rpath,/usr/local/opt/postgresql@${{ matrix.pg }}/lib/postgresql@${{ matrix.pg }}" >> "$GITHUB_ENV"
 
       - name: Build + package tarball (links vendored pure-C core)
         env:

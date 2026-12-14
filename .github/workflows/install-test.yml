@@ -136,7 +136,7 @@ jobs:
           VERSION=\$(su postgres -c "psql -At -c 'SELECT fractal_version();'")
           echo "edition=\$EDITION version=\$VERSION"
           test "\$EDITION" = "Community"
-          test "\$VERSION" = "2.0.24"
+          test "\$VERSION" = "2.0.25"
           echo "ok: Debian install + CREATE EXTENSION + UDF exec (pg\${PG_VER})"
 
           # --- Shipped MCP server verification ---------------------------
@@ -147,8 +147,8 @@ jobs:
               || { echo "FAIL: shipped MCP server binary missing at \${MCP}"; exit 1; }
           MCP_V=\$("\${MCP}" --version)
           echo "mcp=\${MCP} version=\${MCP_V}"
-          test "\${MCP_V}" = "2.0.24" \
-              || { echo "FAIL: MCP server reports \${MCP_V}, expected 2.0.24"; exit 1; }
+          test "\${MCP_V}" = "2.0.25" \
+              || { echo "FAIL: MCP server reports \${MCP_V}, expected 2.0.25"; exit 1; }
           # The lock files install beside the binary, which is where the server looks for them; run it from
           # another directory so that lookup is what has to find them.
           test -f "\$(dirname "\${MCP}")/.mcp-schema-lock" && test -f "\$(dirname "\${MCP}")/.mcp-safety-annotations-lock" \
@@ -310,8 +310,8 @@ jobs:
               || { echo "FAIL: shipped MCP server binary missing at \${MCP}"; exit 1; }
           MCP_V=\$("\${MCP}" --version)
           echo "mcp version=\${MCP_V}"
-          test "\${MCP_V}" = "2.0.24" \
-              || { echo "FAIL: MCP server reports \${MCP_V}, expected 2.0.24"; exit 1; }
+          test "\${MCP_V}" = "2.0.25" \
+              || { echo "FAIL: MCP server reports \${MCP_V}, expected 2.0.25"; exit 1; }
           # The lock files install beside the binary, which is where the server looks for them; run it from
           # another directory so that lookup is what has to find them.
           test -f "\$(dirname "\${MCP}")/.mcp-schema-lock" && test -f "\$(dirname "\${MCP}")/.mcp-safety-annotations-lock" \
@@ -437,7 +437,7 @@ jobs:
           VERSION=\$(su postgres -c "psql -At -c 'SELECT fractal_version();'")
           echo "edition=\$EDITION version=\$VERSION"
           test "\$EDITION" = "Community"
-          test "\$VERSION" = "2.0.24"
+          test "\$VERSION" = "2.0.25"
           echo "ok: RPM install + CREATE EXTENSION + UDF exec (pg\${PG_VER})"
 
           # --- Shipped MCP server verification ---------------------------
@@ -446,8 +446,8 @@ jobs:
               || { echo "FAIL: shipped MCP server binary missing at \${MCP}"; exit 1; }
           MCP_V=\$("\${MCP}" --version)
           echo "mcp=\${MCP} version=\${MCP_V}"
-          test "\${MCP_V}" = "2.0.24" \
-              || { echo "FAIL: MCP server reports \${MCP_V}, expected 2.0.24"; exit 1; }
+          test "\${MCP_V}" = "2.0.25" \
+              || { echo "FAIL: MCP server reports \${MCP_V}, expected 2.0.25"; exit 1; }
           # The lock files install beside the binary, which is where the server looks for them; run it from
           # another directory so that lookup is what has to find them.
           test -f "\$(dirname "\${MCP}")/.mcp-schema-lock" && test -f "\$(dirname "\${MCP}")/.mcp-safety-annotations-lock" \
@@ -524,14 +524,15 @@ jobs:
       matrix:
         include:
           - { arch: arm64,  runner: macos-15 }
-          # GitHub's last Intel image, available until August 2027.
-          - { arch: x86_64, runner: macos-15-intel }
+          # Cross-built on Apple Silicon; the server and the extension run under Rosetta.
+          - { arch: x86_64, runner: macos-15 }
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Install PostgreSQL 17 (Homebrew)
+        if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
           # openssl@3: package-darwin.sh builds the bundled MCP server
@@ -539,12 +540,27 @@ jobs:
           # OpenSSL; without it the tarball ships MCP-less.
           brew install postgresql@17 openssl@3
           echo "$(brew --prefix postgresql@17)/bin" >> "$GITHUB_PATH"
+          echo "PG_BINDIR=$(brew --prefix postgresql@17)/bin" >> "$GITHUB_ENV"
 
-      - name: Build + package the darwin tarball (${{ matrix.arch }}, native)
+      - name: Install PostgreSQL 17 (EDB) + x86_64 OpenSSL (Intel)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          PG_SOURCE=edb bash scripts/ci/install_pg_macos.sh 17
+          bash scripts/ci/build_openssl_x86_64.sh
+          SSL=/usr/local/opt/openssl@3
+          PGLIB="${RUNNER_TEMP%/}/pgbuild/lib"
+          echo "OPENSSL_PREFIX=${SSL}" >> "$GITHUB_ENV"
+          echo "FSQL_OPENSSL_CPPFLAGS=-I${SSL}/include" >> "$GITHUB_ENV"
+          echo "FSQL_OPENSSL_LDFLAGS=-L${SSL}/lib" >> "$GITHUB_ENV"
+          echo "RPATH=-Wl,-rpath,${PGLIB}" >> "$GITHUB_ENV"
+          echo "FSQL_DARWIN_ARCH=x86_64" >> "$GITHUB_ENV"
+
+      - name: Build + package the darwin tarball (${{ matrix.arch }})
         run: |
           set -euo pipefail
           chmod +x scripts/package-darwin.sh scripts/macos/install.sh
-          PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config" \
+          PG_CONFIG="${PG_BINDIR}/pg_config" \
             ./scripts/package-darwin.sh
           ls -l dist/packages
 
@@ -554,7 +570,7 @@ jobs:
           TARBALL=$(ls dist/packages/*-pg17-darwin-${{ matrix.arch }}.tar.gz)
           tar xzf "${TARBALL}" -C /tmp
           DIR=$(basename "${TARBALL}" .tar.gz)
-          PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config" /tmp/"${DIR}"/install.sh
+          PG_CONFIG="${PG_BINDIR}/pg_config" /tmp/"${DIR}"/install.sh
           # File landed where CREATE EXTENSION looks.
           test -f "$(pg_config --sharedir)/extension/fractalsql.control"
 
@@ -562,8 +578,8 @@ jobs:
           # (binary + README + locks + manifest) next to install.sh.
           MCP_V=$(/tmp/"${DIR}"/mcp/fractalsql-postgresql-mcp --version)
           echo "mcp version=${MCP_V}"
-          test "${MCP_V}" = "2.0.24" \
-              || { echo "FAIL: MCP server reports ${MCP_V}, expected 2.0.24"; exit 1; }
+          test "${MCP_V}" = "2.0.25" \
+              || { echo "FAIL: MCP server reports ${MCP_V}, expected 2.0.25"; exit 1; }
           echo "ok: shipped MCP server --version (macOS)"
           # Run from another directory: the lock files beside the binary must be found, and the tool table loads.
           for f in .mcp-schema-lock .mcp-safety-annotations-lock manifest.json; do
@@ -574,7 +590,15 @@ jobs:
       - name: Start PostgreSQL
         run: |
           set -euo pipefail
-          brew services start postgresql@17
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+              # The EDB server is universal: starting it through arch runs its x86_64 slice, which loads the
+              # x86_64 extension.
+              D="${RUNNER_TEMP%/}/pgdata"
+              "${PG_BINDIR}/initdb" -D "${D}" >/dev/null
+              arch -x86_64 "${PG_BINDIR}/pg_ctl" -D "${D}" -l "${D}.log" -w start || { cat "${D}.log"; exit 1; }
+          else
+              brew services start postgresql@17
+          fi
           for i in $(seq 1 30); do
               psql -d postgres -c 'SELECT 1' >/dev/null 2>&1 && break
               sleep 1
@@ -588,7 +612,7 @@ jobs:
           VERSION=$(psql -d postgres -Atc 'SELECT fractal_version();')
           echo "edition=${EDITION} version=${VERSION}"
           test "${EDITION}" = "Community"
-          test "${VERSION}" = "2.0.24"
+          test "${VERSION}" = "2.0.25"
 
           # Search works with no further config.
           psql -d postgres -Atc \
@@ -659,8 +683,8 @@ jobs:
           test -f "$(pg_config --sharedir)/extension/fractalsql.control"
           # Shipped MCP server verification (same check macos-install runs).
           MCP_V=$(/tmp/"${DIR}"/mcp/fractalsql-postgresql-mcp --version)
-          test "${MCP_V}" = "2.0.24" \
-              || { echo "FAIL: MCP server reports ${MCP_V}, expected 2.0.24"; exit 1; }
+          test "${MCP_V}" = "2.0.25" \
+              || { echo "FAIL: MCP server reports ${MCP_V}, expected 2.0.25"; exit 1; }
           ( cd "${RUNNER_TEMP}" && test "$(/tmp/"${DIR}"/mcp/fractalsql-postgresql-mcp --list-tools | wc -l)" -ge 60 )
           test -e /tmp/"${DIR}"/mcp/.mcp-schema-lock && test -e /tmp/"${DIR}"/mcp/.mcp-safety-annotations-lock
 
