@@ -9,13 +9,14 @@
 #
 # Unlike the Linux build (docker/Dockerfile), the macOS extension builds
 # natively with PGXS against a real mac PostgreSQL, linking the vendored
-# darwin core archive (include/darwin-<arch>/). Each arch builds natively on its
-# own runner (arm64 on macos-15, x86_64 on macos-15-intel); the MCP server is
-# built there too and links Homebrew's libpq and openssl@3 dynamically.
+# darwin core archive (include/darwin-<arch>/). Both arches build on Apple
+# Silicon: arm64 against Homebrew, x86_64 as a cross build against the universal
+# EDB PostgreSQL and an x86_64 openssl@3. The MCP server links libpq and
+# openssl@3 dynamically on both.
 #
 # Usage:
 #   PG_CONFIG=/opt/homebrew/opt/postgresql@17/bin/pg_config ./scripts/package-darwin.sh
-#   FSQL_DARWIN_ARCH=x86_64 PG_CONFIG=... ./scripts/package-darwin.sh   # x86_64 (native on an Intel host)
+#   FSQL_DARWIN_ARCH=x86_64 PG_CONFIG=... ./scripts/package-darwin.sh   # x86_64
 #
 # The PG major is taken from `pg_config --version`; one run produces one
 # tarball bound to one server ABI (PG_MODULE_MAGIC), same as the Linux
@@ -100,9 +101,10 @@ done
 # minimum instead of raising the whole package's.
 HAVE_MCP=0
 OPENSSL_PREFIX="${OPENSSL_PREFIX:-$(brew --prefix openssl@3 2>/dev/null || true)}"
-if [[ "${ARCH}" != "$(uname -m)" ]]; then
-    # Homebrew's libpq and openssl@3 are host-arch only; an x86_64 MCP
-    # linked on an arm64 runner fails with undefined OpenSSL/libpq symbols.
+# A cross build needs a libpq and an OpenSSL that carry the target architecture; Homebrew's are host-arch only.
+has_arch() { [[ -f "$1" ]] && lipo -info "$1" | grep -q "${ARCH}"; }
+if [[ "${ARCH}" != "$(uname -m)" ]] \
+    && ! { has_arch "$("${PG_CONFIG}" --libdir)/libpq.dylib" && has_arch "${OPENSSL_PREFIX}/lib/libssl.dylib"; }; then
     echo "warning: cross build (${ARCH} on $(uname -m)) — skipping the MCP server (no ${ARCH} libpq/openssl)" >&2
     if [[ "${FSQL_REQUIRE_MCP:-0}" = "1" ]]; then
         echo "error: FSQL_REQUIRE_MCP=1 and the MCP server cannot be built when cross-compiling" >&2

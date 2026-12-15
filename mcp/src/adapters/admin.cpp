@@ -174,7 +174,7 @@ namespace fsqlmcp
             } } );
         t.back().description = "Confirms the FractalSQL install is alive and which edition (Community/Enterprise) "
             "is active: fractal_version() and fractal_edition(). The one-line sanity check after installing; "
-            "expect a real edition/version back (e.g. Community|2.0.24), plus a startup warning if the engine "
+            "expect a real edition/version back (e.g. Community|2.0.25), plus a startup warning if the engine "
             "version differs from what this server was built against (the version-skew guard warns, never hard-fails).";
 
         // The config-key tools over the engine's GUCs, per-session scoped
